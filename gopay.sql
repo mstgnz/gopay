@@ -88,7 +88,7 @@ CREATE TABLE "public"."callbacks" (
     "installment" int2,
     "session_id" varchar,
     -- SHA-256 (hex) of the random token in the callback URL; the URL carries only the token.
-    "token_hash" text,
+    "token_hash" text NOT NULL,
     PRIMARY KEY ("id")
 );
 ALTER TABLE "public"."callbacks" ADD FOREIGN KEY ("tenant_id") REFERENCES "public"."tenants"("id");

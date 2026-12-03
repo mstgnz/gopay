@@ -104,7 +104,8 @@ info:
        │ Request: { amount, cardInfo, callbackUrl: "app.com/callback" }
        │
        └─► [GoPay] ──► [Provider]
-           │ Modified: { callbackUrl: "gopay.com/v1/callback/provider?originalCallbackUrl=app.com/callback" }
+           │ Modified: { callbackUrl: "gopay.com/v1/callback/provider?state=<token>" }
+           │ (app.com/callback stays in GoPay, behind the single-use token)
            │
            └─► Response: { redirectUrl: "provider-3d-secure-link" }
     ```
@@ -130,10 +131,10 @@ info:
     **Phase 4: Callback Handling**
     ```
     4. [Provider] ──Callback──► [GoPay]
-       │ URL: gopay.com/v1/callback/provider?originalCallbackUrl=app.com/callback
-       │ Data: { paymentId, status, transactionId }
+       │ URL: gopay.com/v1/callback/provider?state=<token>
+       │ Data: the bank's 3D result fields
        │
-       └─► [GoPay] processes result
+       └─► [GoPay] completes the payment with the provider
            │
            └─► [GoPay] ──POST Redirect──► [App]
                │ Method: POST (via auto-submitted HTML form)
@@ -162,13 +163,18 @@ info:
     - ⚠️ **Timeout Considerations**: Ensure session timeout > payment duration
 
     ### 🔗 Callback URL Transformation & POST Redirect
-    **GoPay automatically transforms your callback URLs and uses POST redirect:**
+    **GoPay keeps your callback URL and gives the provider its own single-use callback URL:**
     ```
     Your Original:  "https://app.com/payment-callback"
-    GoPay Sends:    "https://gopay.com/v1/callback/iyzico?originalCallbackUrl=https://app.com/payment-callback"
-    Provider Returns: "https://gopay.com/v1/callback/iyzico?originalCallbackUrl=...&paymentId=123&status=success"
+    GoPay Sends:    "https://gopay.com/v1/callback/paycell?state=<token>"
+    Provider Returns: "https://gopay.com/v1/callback/paycell?state=<token>" (with the bank's 3D result)
     GoPay POST Redirects to: "https://app.com/payment-callback"
     ```
+    The token works once and expires; a callback with an unknown, used or expired token is refused.
+
+    If the callback fails, the payer can get an error page and no form reaches your callback URL.
+    The form passes through the payer's browser, so confirm the outcome with
+    `GET /v1/payments/{provider}/{paymentID}` before you book the payment.
     
     **⚠️ Important: Your callback URL must accept POST requests**
     
@@ -182,7 +188,8 @@ info:
       "errorCode": "",
       "transactionId": "txn456",
       "amount": "100.50",
-      "currency": "TRY"
+      "currency": "TRY",
+      "sessionId": ""
     }
     ```
 
@@ -2185,20 +2192,20 @@ paths:
         ```
         
         **URL Transformation & POST Redirect:**
-        - **Provider sends to GoPay:** `gopay.com/v1/callback/iyzico?originalCallbackUrl=app.com/callback&paymentId=123&status=success`
+        - **Provider sends to GoPay:** `gopay.com/v1/callback/paycell?state=<token>`, the URL GoPay gave it when the 3D payment started
         - **GoPay processes and POST redirects to:** `app.com/callback` (using auto-submitted HTML form)
-        
+
         **⚠️ Critical: Your callback URL must handle POST requests**
-        
+
         **Session Preservation:**
         - ✅ Your app's session (PHP, Node.js, etc.) is preserved
         - ✅ Browser maintains session cookies across redirects
         - ✅ No authentication required (called by payment providers)
-        
-        **Multi-Tenant Support:**
-        - Include `tenantId` query parameter for proper tenant routing
-        - GoPay automatically routes to correct tenant configuration
-        - Provider name is validated against active providers
+
+        **State token:**
+        - The tenant, payment and your callback URL stay in GoPay; the URL carries only the token
+        - The token works once, for this provider only, and expires
+        - If the callback fails, no form may reach your callback URL; confirm the outcome with the status endpoint
       tags: [3D Secure]
       parameters:
         - name: provider
@@ -2208,37 +2215,13 @@ paths:
             type: string
             enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
           description: Payment provider name (must exist in providers table)
-          example: iyzico
-        - name: tenantId
+          example: paycell
+        - name: state
           in: query
           required: true
           schema:
             type: string
-          description: Tenant identifier for multi-tenant callback routing (optional)
-          example: abc_project
-        - name: paymentId
-          in: query
-          required: true
-          schema:
-            type: string
-          description: Payment ID from initial 3D request
-        - name: conversationId
-          in: query
-          schema:
-            type: string
-          description: Conversation ID for tracking
-        - name: successUrl
-          in: query
-          schema:
-            type: string
-            format: uri
-          description: URL to redirect on success
-        - name: errorUrl
-          in: query
-          schema:
-            type: string
-            format: uri
-          description: URL to redirect on error
+          description: Single-use state token GoPay issued when the 3D payment started
       responses:
         '200':
           description: Auto-submitted HTML form for POST redirect
@@ -2277,20 +2260,20 @@ paths:
         ```
         
         **URL Transformation & POST Redirect:**
-        - **Provider sends to GoPay:** `gopay.com/v1/callback/iyzico?originalCallbackUrl=app.com/callback&paymentId=123&status=success`
+        - **Provider sends to GoPay:** `gopay.com/v1/callback/paycell?state=<token>`, the URL GoPay gave it when the 3D payment started
         - **GoPay processes and POST redirects to:** `app.com/callback` (using auto-submitted HTML form)
-        
+
         **⚠️ Critical: Your callback URL must handle POST requests**
-        
+
         **Session Preservation:**
         - ✅ Your app's session (PHP, Node.js, etc.) is preserved
         - ✅ Browser maintains session cookies across redirects
         - ✅ No authentication required (called by payment providers)
-        
-        **Multi-Tenant Support:**
-        - Include `tenantId` query parameter for proper tenant routing
-        - GoPay automatically routes to correct tenant configuration
-        - Provider name is validated against active providers
+
+        **State token:**
+        - The tenant, payment and your callback URL stay in GoPay; the URL carries only the token
+        - The token works once, for this provider only, and expires
+        - If the callback fails, no form may reach your callback URL; confirm the outcome with the status endpoint
       tags: [3D Secure]
       parameters:
         - name: provider
@@ -2300,32 +2283,21 @@ paths:
             type: string
             enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
           description: Payment provider name (must exist in providers table)
-          example: iyzico
-        - name: tenantId
+          example: paycell
+        - name: state
           in: query
           required: true
           schema:
-            type: integer
-          description: Tenant identifier for multi-tenant callback routing (optional)
-          example: 1
+            type: string
+          description: Single-use state token GoPay issued when the 3D payment started
       requestBody:
         content:
           application/x-www-form-urlencoded:
             schema:
               type: object
-              properties:
-                paymentId:
-                  type: string
-                  description: Payment ID
-                conversationId:
-                  type: string
-                  description: Conversation ID
-                status:
-                  type: string
-                  description: 3D authentication status
-                mdStatus:
-                  type: string
-                  description: 3D authentication result
+              description: The bank's 3D result fields; names and meaning differ per provider
+              additionalProperties:
+                type: string
       responses:
         '200':
           description: Auto-submitted HTML form for POST redirect

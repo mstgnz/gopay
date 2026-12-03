@@ -165,7 +165,7 @@ type RefundResponse struct {
 }
 
 // CallbackState is the server-side record of a 3D payment, stored in the callbacks table and
-// referenced from the provider callback URL by its numeric id.
+// referenced from the provider callback URL by a single-use token (only its hash is stored).
 type CallbackState struct {
 	TenantID         int       `json:"tenantId"`
 	Installment      int       `json:"installment"`

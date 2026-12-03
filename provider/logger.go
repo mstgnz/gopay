@@ -133,6 +133,16 @@ func (l *DBPaymentLogger) LogResponse(ctx context.Context, logID int64, response
 // error code on the row: the error payload is a plain map, so the *PaymentResponse type
 // assertion below cannot recover it and error_code would otherwise stay empty.
 func (l *DBPaymentLogger) logResponse(ctx context.Context, logID int64, response any, processingMs int64, errorCodeOverride string) error {
+	// A row gets one answer and a failed write is not retried, so the mapping is spent on every path;
+	// removing it only after a successful update leaked one entry per failure.
+	l.mapMutex.Lock()
+	tableName, exists := l.logProviderMap[logID]
+	delete(l.logProviderMap, logID)
+	l.mapMutex.Unlock()
+	if !exists {
+		return fmt.Errorf("no provider table mapping found for log ID: %d", logID)
+	}
+
 	// Convert response to map[string]any for sanitization
 	var responseMap map[string]any
 	responseBytes, err := json.Marshal(response)
@@ -170,15 +180,6 @@ func (l *DBPaymentLogger) logResponse(ctx context.Context, logID int64, response
 
 	if errorCodeOverride != "" {
 		errorCode = errorCodeOverride
-	}
-
-	// Get the provider table name from our mapping
-	l.mapMutex.RLock()
-	tableName, exists := l.logProviderMap[logID]
-	l.mapMutex.RUnlock()
-
-	if !exists {
-		return fmt.Errorf("no provider table mapping found for log ID: %d", logID)
 	}
 
 	// Update the specific table directly instead of trying all tables.
@@ -219,11 +220,6 @@ func (l *DBPaymentLogger) logResponse(ctx context.Context, logID int64, response
 	if rowsAffected == 0 {
 		return fmt.Errorf("no rows updated for log ID: %d in table: %s", logID, tableName)
 	}
-
-	// Clean up the mapping to prevent memory leaks
-	l.mapMutex.Lock()
-	delete(l.logProviderMap, logID)
-	l.mapMutex.Unlock()
 
 	return nil
 }
@@ -415,12 +411,15 @@ func AddProviderRequestToClientRequest(providerName, keyName string, providerReq
 	return nil
 }
 
+// GetProviderRequestFromLogWithPaymentID returns the first value of key at any depth in the payment's
+// log rows. 3D callback rows are skipped: the payer posts the callback and could plant the key there,
+// before CallbackFormKey at the top level and since then under it.
 func GetProviderRequestFromLogWithPaymentID(providerName string, paymentID string, key string) (string, error) {
 	query := fmt.Sprintf(`
 		WITH RECURSIVE json_tree AS (
 			SELECT key, value
 			FROM %s, jsonb_each(request)
-			WHERE payment_id = $1
+			WHERE payment_id = $1 AND endpoint IS DISTINCT FROM $3
 
 			UNION ALL
 
@@ -436,7 +435,7 @@ func GetProviderRequestFromLogWithPaymentID(providerName string, paymentID strin
 	`, providerName)
 
 	var result string
-	err := config.App().DB.QueryRow(query, paymentID, key).Scan(&result)
+	err := config.App().DB.QueryRow(query, paymentID, key, Complete3DEndpoint).Scan(&result)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("key %s not found", key)
@@ -455,8 +454,9 @@ var ErrLogValueNotFound = errors.New("not found")
 
 // GetPaymentRequestObjectFromLog returns the JSON text of the object request->key from the most
 // recent log row of paymentID, its 3D callback rows included (see GetPaymentNestedRequestValueFromLog).
-// Reading the object whole keeps its fields from one row. Only an object matches: a callback row also
-// holds the payer's form fields at the top level, always as strings, so a payer cannot supply one.
+// Reading the object whole keeps its fields from one row. Only an object matches: a callback row holds
+// the payer's form fields as strings, under CallbackFormKey or (rows logged before it) at the top
+// level, so a payer cannot supply one.
 func GetPaymentRequestObjectFromLog(providerName, paymentID, key string) (string, error) {
 	where, args := paymentRows(true, []any{paymentID, key})
 	query := fmt.Sprintf(`
@@ -495,6 +495,9 @@ func paymentRows(withCallback bool, args []any) (string, []any) {
 
 // Complete3DEndpoint is the endpoint recorded on a 3D callback's log row.
 const Complete3DEndpoint = "/payment/3d/complete"
+
+// CallbackFormKey holds, on a 3D callback's log row, the fields the payer's browser posted.
+const CallbackFormKey = "callbackForm"
 
 // Start3DEndpoint is the endpoint recorded on a 3D payment start's log row.
 const Start3DEndpoint = "/payment/3d"
@@ -602,40 +605,6 @@ func nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey stri
 	}
 
 	return result.String, nil
-}
-
-func GetProviderRequestFromLogWithLogID(providerName string, logID int64, key string) (string, error) {
-	query := fmt.Sprintf(`
-		WITH RECURSIVE json_tree AS (
-			SELECT key, value
-			FROM %s, jsonb_each(request)
-			WHERE id = $1
-
-			UNION ALL
-
-			SELECT e.key, e.value
-			FROM json_tree jt,
-				jsonb_each(jt.value) e
-			WHERE jsonb_typeof(jt.value) = 'object'
-		)
-		SELECT value::text
-		FROM json_tree
-		WHERE key = $2
-		LIMIT 1;
-	`, providerName)
-
-	var result string
-	err := config.App().DB.QueryRow(query, logID, key).Scan(&result)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", fmt.Errorf("key %s not found", key)
-		}
-		return "", fmt.Errorf("failed to find key in JSON: %w", err)
-	}
-
-	result = strings.ReplaceAll(result, `"`, "")
-
-	return result, nil
 }
 
 // ErrUnknownProvider is returned when a log query names a provider that is not registered.

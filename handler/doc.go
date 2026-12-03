@@ -190,20 +190,19 @@
 //
 // # Callback and Webhook Handling
 //
-// The PaymentHandler also manages provider callbacks and webhooks with multi-tenant support:
+// The PaymentHandler also manages provider callbacks and webhooks:
 //
 //	// 3D Secure callbacks (no authentication required - called by payment providers)
 //	r.HandleFunc("/v1/callback/{provider}", paymentHandler.HandleCallback)
-//	r.HandleFunc("/callback/{provider}", paymentHandler.HandleCallback) // Legacy
 //
 //	// Payment webhooks (no authentication required - signature validated)
 //	r.Post("/v1/webhooks/{provider}", paymentHandler.HandleWebhook)
-//	r.Post("/webhooks/{provider}", paymentHandler.HandleWebhook) // Legacy
 //
-// These endpoints automatically preserve tenant information via query parameters:
+// A callback carries only the single-use state token GoPay issued when the payment started; the
+// tenant and the consumer's callbackUrl stay server-side:
 //
-//	/v1/callback/iyzico?tenantId=APP1&paymentId=123&originalCallbackUrl=...
-//	/v1/webhooks/iyzico?tenantId=APP1
+//	/v1/callback/paycell?state={token}
+//	/v1/webhooks/paycell?environment=production
 //
 // # Analytics Handler
 //

@@ -226,14 +226,15 @@
 //
 // # Callbacks and Webhooks
 //
-// GoPay handles provider callbacks and webhooks automatically with multi-tenant support:
+// GoPay gives the provider its own 3D callback URL and keeps the payment's tenant and the consumer's
+// callbackUrl server-side, behind a single-use state token:
 //
-//   - Callback URLs: /v1/callback/{provider}?tenantId={tenantId}
-//   - Webhook URLs: /v1/webhooks/{provider}?tenantId={tenantId}
-//   - Legacy URLs: /callback/{provider}, /webhooks/{provider}
+//   - Callback URL: /v1/callback/{provider}?state={token}
+//   - Webhook URL: /v1/webhooks/{provider}?environment={sandbox|production}
 //
-// The system preserves tenant information and routes responses back to
-// the correct application.
+// When the callback completes, GoPay auto-submits the result as a POST form to the consumer's
+// callbackUrl. When it fails, the form may not be posted at all. The form also passes through the
+// payer's browser, so the consumer confirms the outcome with the status endpoint before booking it.
 //
 // # Logging and Analytics
 //

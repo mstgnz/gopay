@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,35 +14,32 @@ import (
 	"github.com/mstgnz/gopay/infra/config"
 )
 
-// insertCallbackRow writes a callbacks row whose expires_at is now() plus expiresIn on the database
-// clock; a negative interval makes it already expired.
-func insertCallbackRow(t *testing.T, providerName, paymentID string, used bool, expiresIn string) int64 {
-	t.Helper()
-	var id int64
-	err := config.App().DB.QueryRow(
-		`INSERT INTO callbacks (tenant_id, provider, payment_id, state_data, expires_at, used)
-		 VALUES (1, $1, $2::text, jsonb_build_object('paymentId', $2::text), now() + $3::interval, $4) RETURNING id`,
-		providerName, paymentID, expiresIn, used,
-	).Scan(&id)
-	if err != nil {
-		t.Fatalf("insert callbacks row: %v", err)
-	}
-	deleteCallbackRowOnCleanup(t, id)
-	return id
-}
-
-// insertTokenRow is insertCallbackRow with a token, the only state a callback URL can carry.
+// insertTokenRow writes a callbacks row whose expires_at is now() plus expiresIn on the database
+// clock (a negative interval makes it already expired) and returns it with the token its URL carries.
 func insertTokenRow(t *testing.T, providerName, paymentID string, used bool, expiresIn string) (int64, string) {
 	t.Helper()
 	token, tokenHash, err := newCallbackToken()
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := insertCallbackRow(t, providerName, paymentID, used, expiresIn)
-	if _, err := config.App().DB.Exec(`UPDATE callbacks SET token_hash = $1 WHERE id = $2`, tokenHash, id); err != nil {
-		t.Fatalf("set token_hash: %v", err)
+	var id int64
+	err = config.App().DB.QueryRow(
+		`INSERT INTO callbacks (tenant_id, provider, payment_id, state_data, expires_at, used, token_hash)
+		 VALUES (1, $1, $2::text, jsonb_build_object('paymentId', $2::text), now() + $3::interval, $4, $5) RETURNING id`,
+		providerName, paymentID, expiresIn, used, tokenHash,
+	).Scan(&id)
+	if err != nil {
+		t.Fatalf("insert callbacks row: %v", err)
 	}
+	deleteCallbackRowOnCleanup(t, id)
 	return id, token
+}
+
+// insertCallbackRow is insertTokenRow for a test that never presents the token.
+func insertCallbackRow(t *testing.T, providerName, paymentID string, used bool, expiresIn string) int64 {
+	t.Helper()
+	id, _ := insertTokenRow(t, providerName, paymentID, used, expiresIn)
+	return id
 }
 
 func deleteCallbackRowOnCleanup(t *testing.T, id int64) {
@@ -305,5 +303,73 @@ func TestCallbackStateOf(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("CallbackStateOf(%s, %s) = %v, want %v", tt.provider, tt.paymentID, got, tt.want)
 		}
+	}
+}
+
+// formLogger keeps the request logged for the 3D callback row.
+type formLogger struct {
+	recLogger
+	callback any
+}
+
+func (l *formLogger) LogRequest(ctx context.Context, tenantID int, providerName, method, endpoint string, request any, userAgent, clientIP string) (int64, error) {
+	if endpoint == Complete3DEndpoint {
+		l.callback = request
+	}
+	return l.recLogger.LogRequest(ctx, tenantID, providerName, method, endpoint, request, userAgent, clientIP)
+}
+
+// formProvider keeps the data Complete3DPayment hands to the provider.
+type formProvider struct {
+	scriptedProvider
+	data map[string]string
+}
+
+func (p *formProvider) Clone() PaymentProvider { return p }
+func (p *formProvider) Complete3DPayment(_ context.Context, _ *CallbackState, data map[string]string) (*PaymentResponse, error) {
+	p.data = maps.Clone(data)
+	return p.resp, nil
+}
+
+// The callback row logs GoPay's values from the stored state and the payer's form apart, while the
+// provider still gets the payer's fields with GoPay's values on top.
+func TestComplete3DPaymentLogsThePayerFormApart(t *testing.T) {
+	requireTestDB(t)
+	stateID, err := StoreCallbackState(context.Background(), CallbackState{
+		TenantID: 1, Provider: "paycell", PaymentID: "X2", Amount: 10, Currency: "TRY", ClientIP: "1.2.3.4", Environment: "sandbox",
+	})
+	if err != nil {
+		t.Fatalf("StoreCallbackState: %v", err)
+	}
+	deleteCallbackRowOnCleanup(t, callbackRowID(t, stateID))
+
+	p := &formProvider{scriptedProvider: scriptedProvider{resp: &PaymentResponse{Success: true, Status: StatusSuccessful, PaymentID: "X2"}}}
+	GetProviderCache().Set(1, "paycell", "sandbox", p)
+	t.Cleanup(func() { GetProviderCache().Delete(1, "paycell", "sandbox") })
+	log := &formLogger{}
+
+	posted := map[string]string{"state": stateID, "paymentId": "forged", "providerProvisionRequest": "forged", "mdStatus": "1"}
+	if _, err := NewPaymentService(log, newFakeStore()).Complete3DPayment(context.Background(), "paycell", stateID, maps.Clone(posted)); err != nil {
+		t.Fatalf("Complete3DPayment: %v", err)
+	}
+
+	gopay := map[string]string{"paymentId": "X2", "amount": "10.00", "currency": "TRY", "clientIp": "1.2.3.4"}
+	logged, ok := log.callback.(map[string]any)
+	if !ok || len(logged) != len(gopay)+1 {
+		t.Fatalf("logged callback request %v; want GoPay's %d values and %s", log.callback, len(gopay), CallbackFormKey)
+	}
+	for k, v := range gopay {
+		if logged[k] != v {
+			t.Errorf("logged %s = %v, want %q from the state", k, logged[k], v)
+		}
+	}
+	if form, ok := logged[CallbackFormKey].(map[string]string); !ok || !maps.Equal(form, posted) {
+		t.Errorf("logged %s = %v, want the payer's fields %v", CallbackFormKey, logged[CallbackFormKey], posted)
+	}
+
+	want := maps.Clone(posted)
+	maps.Copy(want, gopay)
+	if !maps.Equal(p.data, want) {
+		t.Errorf("provider data %v, want %v", p.data, want)
 	}
 }

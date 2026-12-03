@@ -58,7 +58,8 @@ GoPay is a centralized payment gateway that standardizes multiple payment provid
    │ Request: { amount, cardInfo, callbackUrl: "app.com/callback" }
    │
    └─► [GoPay] ──► [Provider]
-       │ Modified: { callbackUrl: "gopay.com/v1/callback/provider?originalCallbackUrl=app.com/callback" }
+       │ Modified: { callbackUrl: "gopay.com/v1/callback/provider?state=<token>" }
+       │ (app.com/callback stays in GoPay, behind the single-use token)
        │
        └─► Response: { redirectUrl: "provider-3d-secure-link" }
 ```
@@ -87,13 +88,15 @@ GoPay is a centralized payment gateway that standardizes multiple payment provid
 
 ```
 4. [Provider] ──Callback──► [GoPay]
-   │ URL: gopay.com/v1/callback/provider?originalCallbackUrl=app.com/callback
-   │ Data: { paymentId, status, transactionId }
+   │ URL: gopay.com/v1/callback/provider?state=<token>
+   │ Data: the bank's 3D result fields
    │
-   └─► [GoPay] processes result
+   └─► [GoPay] completes the payment with the provider
        │
-       └─► [GoPay] ──Redirect──► [App]
-           │ URL: app.com/callback?success=true&paymentId=123&status=successful
+       └─► [GoPay] ──POST form──► [App]
+           │ URL: app.com/callback (the callbackUrl from Phase 1)
+           │ Fields: success, paymentId, status, message, errorCode,
+           │         transactionId, amount, currency, sessionId
            │
            └─► [App] shows success/failure page to user
 ```
@@ -285,20 +288,22 @@ header("Location: " . $redirectUrl); // User goes to bank page
 
 ```php
 <?php
-// Step 3: Handle callback (yourapp.com/payment-callback)
+// Step 3: Handle callback (yourapp.com/payment-callback). GoPay POSTs a form.
 session_start();
 
-if($_GET['success'] === 'true') {
-    $paymentId = $_GET['paymentId'];
-    $status = $_GET['status'];
-    $transactionId = $_GET['transactionId'];
+if(($_POST['success'] ?? '') === 'true') {
+    $paymentId = $_POST['paymentId'];
+    $status = $_POST['status'];
+    $transactionId = $_POST['transactionId'];
 
-    // Payment successful - redirect to success page
-    header("Location: /payment-success?payment=" . $paymentId);
+    // The form passed through the payer's browser: confirm with
+    // GET /v1/payments/{provider}/{paymentId} before booking the payment.
+    header("Location: /payment-success?payment=" . urlencode($paymentId));
 } else {
-    $error = $_GET['error'];
+    $message = $_POST['message'] ?? '';
+    $errorCode = $_POST['errorCode'] ?? '';
     // Payment failed - redirect to error page
-    header("Location: /payment-failed?error=" . urlencode($error));
+    header("Location: /payment-failed?error=" . urlencode($errorCode . ' ' . $message));
 }
 ?>
 ```
@@ -395,16 +400,18 @@ POST /v1/payments/{provider}/refund          # Process refund
 ```
 # 3D Secure Callbacks (Automatic - Provider calls these)
 GET|POST /v1/callback/{provider}             # 3D Secure completion callback
-Parameters: ?originalCallbackUrl=yourapp.com/callback&paymentId=123&status=success
+Parameters: ?state=<token> (single-use, issued by GoPay when the 3D payment starts)
 
 # Payment Webhooks (Automatic - Provider notifications)
-POST /v1/webhooks/{provider}                 # Payment status notifications
+POST /v1/webhooks/{provider}?environment=sandbox|production   # Payment status notifications
 ```
 
 **Callback Flow:**
 
-- Provider redirects user to: `gopay.com/v1/callback/iyzico?originalCallbackUrl=yourapp.com/callback`
-- GoPay processes and redirects to: `yourapp.com/callback?success=true&paymentId=123&status=successful`
+- The provider sends the payer to: `gopay.com/v1/callback/{provider}?state=<token>`
+- GoPay completes the payment and POSTs the result as a form to your `callbackUrl`: `success`, `paymentId`, `status`, `message`, `errorCode`, `transactionId`, `amount`, `currency`, `sessionId`
+- If the callback fails, the payer can get an error page and no form reaches your `callbackUrl`.
+- The form passes through the payer's browser: confirm the outcome with `GET /v1/payments/{provider}/{paymentID}` before you book the payment.
 
 **You don't call these endpoints directly - they're called by payment providers.**
 

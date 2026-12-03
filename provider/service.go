@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
 
@@ -151,6 +152,17 @@ func (s *PaymentService) CreatePayment(ctx context.Context, environment, provide
 	return response, err
 }
 
+// callbackLogRequest is the callback row's logged request: GoPay's values at the top level, the payer's
+// form only under CallbackFormKey, so no log lookup can read a value the payer chose.
+func callbackLogRequest(gopay, form map[string]string) map[string]any {
+	req := make(map[string]any, len(gopay)+1)
+	for k, v := range gopay {
+		req[k] = v
+	}
+	req[CallbackFormKey] = form
+	return req
+}
+
 // Complete3DPayment completes a 3D secure payment after user authentication
 func (s *PaymentService) Complete3DPayment(ctx context.Context, providerName, state string, data map[string]string) (*PaymentResponse, error) {
 	callbackState, err := HandleCallbackState(ctx, providerName, state)
@@ -163,15 +175,20 @@ func (s *PaymentService) Complete3DPayment(ctx context.Context, providerName, st
 		return nil, err
 	}
 
-	data["currency"] = callbackState.Currency
-	data["clientIp"] = callbackState.ClientIP
-	data["paymentId"] = callbackState.PaymentID
-	data["amount"] = fmt.Sprintf("%.2f", callbackState.Amount)
+	// data holds every field the payer's browser posted; the provider reads them with GoPay's values on top.
+	form := maps.Clone(data)
+	gopay := map[string]string{
+		"currency":  callbackState.Currency,
+		"clientIp":  callbackState.ClientIP,
+		"paymentId": callbackState.PaymentID,
+		"amount":    fmt.Sprintf("%.2f", callbackState.Amount),
+	}
+	maps.Copy(data, gopay)
 	// The state carries the start's log id; the completion's own log id replaces it below.
 	startLogID := callbackState.LogID
 
 	startTime := time.Now()
-	logID, err := s.logger.LogRequest(ctx, callbackState.TenantID, providerName, "POST", Complete3DEndpoint, data, "", "")
+	logID, err := s.logger.LogRequest(ctx, callbackState.TenantID, providerName, "POST", Complete3DEndpoint, callbackLogRequest(gopay, form), "", "")
 	if err != nil {
 		logger.Warn("Failed to log 3D completion request", logger.LogContext{
 			Provider: providerName,

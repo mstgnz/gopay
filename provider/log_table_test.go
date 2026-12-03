@@ -48,3 +48,15 @@ func TestProviderSpecificLogger_RejectsUnregisteredProvider(t *testing.T) {
 		t.Errorf("mixed-case provider: got %q, %v; want the lowercase table", got, err)
 	}
 }
+
+// A row gets one answer and a failed write is not retried, so its table mapping must go even when
+// the write fails; a nil db proves the failure came before any query.
+func TestLogResponseSpendsTheMappingWhenTheWriteFails(t *testing.T) {
+	l := &DBPaymentLogger{logProviderMap: map[int64]string{7: "paycell"}}
+	if err := l.LogResponse(context.Background(), 7, make(chan int), 0); err == nil {
+		t.Fatal("logging an answer that cannot be encoded succeeded")
+	}
+	if n := len(l.logProviderMap); n != 0 {
+		t.Errorf("%d mappings left after the failed write; want 0", n)
+	}
+}

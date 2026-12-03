@@ -122,6 +122,11 @@ func (s *CardService) RegisterCard(ctx context.Context, environment, providerNam
 	if err != nil {
 		return nil, nil, err
 	}
+	// Resolved before the wallet is touched, so a failed lookup cannot leave a card GoPay has no row for.
+	providerID, err := s.providerConfig.GetProviderIDByName(providerName)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	logID, start := s.startLog(ctx, tenantID, providerName, "/cards/register", request, request.ClientIP, "")
 	request.LogID = logID
@@ -132,11 +137,6 @@ func (s *CardService) RegisterCard(ctx context.Context, environment, providerNam
 	}
 	if resp == nil || !resp.Success {
 		return resp, nil, errors.New("card registration failed")
-	}
-
-	providerID, err := s.providerConfig.GetProviderIDByName(providerName)
-	if err != nil {
-		return resp, nil, err
 	}
 
 	card := &SavedCard{
@@ -150,7 +150,10 @@ func (s *CardService) RegisterCard(ctx context.Context, environment, providerNam
 		CardType:       resp.CardType,
 		Alias:          request.Alias,
 	}
-	id, err := s.repo.Create(ctx, card)
+	// The provider wallet already holds the card, so the row must land even if the consumer left.
+	writeCtx, cancel := afterProvider(ctx)
+	defer cancel()
+	id, err := s.repo.Create(writeCtx, card)
 	if err != nil {
 		return resp, nil, err
 	}
@@ -195,7 +198,10 @@ func (s *CardService) DeleteSavedCard(ctx context.Context, environment, provider
 		return err
 	}
 
-	return s.repo.SoftDeleteByID(ctx, tenantID, cardRowID)
+	// The provider wallet already dropped the card, so its row must go even if the consumer left.
+	writeCtx, cancel := afterProvider(ctx)
+	defer cancel()
+	return s.repo.SoftDeleteByID(writeCtx, tenantID, cardRowID)
 }
 
 // PaySavedCard charges a saved card by GoPay row id. use3D selects the 3D vs non-3D flow.

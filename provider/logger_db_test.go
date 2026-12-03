@@ -52,7 +52,8 @@ func TestGetPaymentRequestObjectFromLog(t *testing.T) {
 	insertPaycellLogRow(t, paymentID, `{"other":{"code":"x"}}`)
 	// A JSON null is not a value; it must not shadow the older object.
 	insertPaycellLogRow(t, paymentID, `{"result":null}`)
-	// A string is a payer's form field on a callback row, even when its text parses as JSON.
+	// A string is a payer's form field on a callback row logged before CallbackFormKey, even when its
+	// text parses as JSON.
 	insertPaycellLogRowAt(t, Complete3DEndpoint, "", fmt.Sprintf(`{"paymentId":%q,"result":"{\"code\":\"1\"}"}`, paymentID))
 
 	got, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "result")
@@ -205,6 +206,25 @@ func TestGetProviderNestedRequestValueFromLog_NotFoundSentinel(t *testing.T) {
 	// Callers and logs read this text; wrapping the sentinel must not change it.
 	if err.Error() != "nested key providerProvisionRequest.referenceNumber not found" {
 		t.Errorf("message = %q", err.Error())
+	}
+}
+
+// The payer posts the callback, so a key on a callback row is never read: not at the top level (rows
+// logged before CallbackFormKey) and not under it. The start row's value wins.
+func TestRecursiveLookupSkipsCallbackRows(t *testing.T) {
+	requireTestDB(t)
+	paymentID := fmt.Sprintf("cbform-%d", time.Now().UnixNano())
+	insertPaycellLogRowAt(t, Start3DEndpoint, paymentID, `{"getThreeDSessionRequest":{"cardToken":"start-token","msisdn":"5550000000"}}`)
+	insertPaycellLogRowAt(t, Complete3DEndpoint, paymentID, fmt.Sprintf(
+		`{"paymentId":%q,"cardToken":"forged-top","callbackForm":{"msisdn":"forged-form","savedCardId":"forged-card"}}`, paymentID))
+
+	for key, want := range map[string]string{"cardToken": "start-token", "msisdn": "5550000000"} {
+		if got, err := GetProviderRequestFromLogWithPaymentID("paycell", paymentID, key); err != nil || got != want {
+			t.Errorf("%s = %q, %v; want %q from the start row", key, got, err, want)
+		}
+	}
+	if got, err := GetProviderRequestFromLogWithPaymentID("paycell", paymentID, "savedCardId"); err == nil {
+		t.Errorf("savedCardId = %q, found only on the callback row; want not found", got)
 	}
 }
 
