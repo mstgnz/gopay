@@ -125,7 +125,7 @@ func (s *PaymentService) CreatePayment(ctx context.Context, environment, provide
 	if logID > 0 {
 		if err != nil {
 			// Log error
-			if logErr := s.logger.LogError(ctx, logID, "PROVIDER_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "PROVIDER_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log payment error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{
@@ -195,7 +195,7 @@ func (s *PaymentService) Complete3DPayment(ctx context.Context, providerName, st
 
 	if logID > 0 {
 		if err != nil {
-			if logErr := s.logger.LogError(ctx, logID, "3D_COMPLETION_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "3D_COMPLETION_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log 3D completion error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{
@@ -253,7 +253,7 @@ func (s *PaymentService) GetPaymentStatus(ctx context.Context, environment, prov
 
 	if logID > 0 {
 		if err != nil {
-			if logErr := s.logger.LogError(ctx, logID, "STATUS_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "STATUS_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log status error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{
@@ -335,7 +335,7 @@ func (s *PaymentService) CancelPayment(ctx context.Context, environment, provide
 
 	if logID > 0 {
 		if err != nil {
-			if logErr := s.logger.LogError(ctx, logID, "CANCEL_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "CANCEL_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log cancel error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{
@@ -421,7 +421,7 @@ func (s *PaymentService) RefundPayment(ctx context.Context, environment, provide
 
 	if logID > 0 {
 		if err != nil {
-			if logErr := s.logger.LogError(ctx, logID, "REFUND_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "REFUND_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log refund error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{
@@ -476,7 +476,7 @@ func (s *PaymentService) GetInstallmentCount(ctx context.Context, environment, p
 
 	if logID > 0 {
 		if err != nil {
-			if logErr := s.logger.LogError(ctx, logID, "INSTALLMENT_COUNT_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "INSTALLMENT_COUNT_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log installment count error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{
@@ -541,7 +541,7 @@ func (s *PaymentService) GetCommission(ctx context.Context, environment, provide
 
 	if logID > 0 {
 		if err != nil {
-			if logErr := s.logger.LogError(ctx, logID, "COMMISSION_ERROR", err.Error(), processingMs); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "COMMISSION_ERROR"), err.Error(), processingMs); logErr != nil {
 				logger.Warn("Failed to log commission error", logger.LogContext{
 					Provider: providerName,
 					Fields: map[string]any{

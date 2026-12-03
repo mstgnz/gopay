@@ -146,7 +146,7 @@ var recordedStatuses = map[PaymentStatus]bool{
 // "error"; a status the row does not know is left unrecorded rather than guessed.
 func paymentOutcome(resp *PaymentResponse, err error) (PaymentStatus, string) {
 	if err != nil || resp == nil {
-		return paymentError, "PROVIDER_ERROR"
+		return paymentError, providerErrorCode(err, "PROVIDER_ERROR")
 	}
 	if !recordedStatuses[resp.Status] {
 		return "", resp.ErrorCode
@@ -177,7 +177,7 @@ func operationEvent(kind string, done PaymentStatus, success bool, errorCode str
 	ev := PaymentEvent{Kind: kind, ErrorCode: errorCode, Amount: amount, LogID: logID}
 	switch {
 	case err != nil:
-		ev.Status, ev.ErrorCode = paymentError, "PROVIDER_ERROR"
+		ev.Status, ev.ErrorCode = paymentError, providerErrorCode(err, "PROVIDER_ERROR")
 	case success:
 		ev.Status, ev.PaymentStatus = done, done
 	default:

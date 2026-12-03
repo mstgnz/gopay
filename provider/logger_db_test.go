@@ -43,7 +43,7 @@ func insertPaycellLogRowAt(t *testing.T, endpoint, paymentID, requestJSON string
 	})
 }
 
-func TestGetProviderRequestObjectFromLog(t *testing.T) {
+func TestGetPaymentRequestObjectFromLog(t *testing.T) {
 	requireTestDB(t)
 	paymentID := fmt.Sprintf("logobj-%d", time.Now().UnixNano())
 
@@ -52,20 +52,22 @@ func TestGetProviderRequestObjectFromLog(t *testing.T) {
 	insertPaycellLogRow(t, paymentID, `{"other":{"code":"x"}}`)
 	// A JSON null is not a value; it must not shadow the older object.
 	insertPaycellLogRow(t, paymentID, `{"result":null}`)
+	// A string is a payer's form field on a callback row, even when its text parses as JSON.
+	insertPaycellLogRowAt(t, Complete3DEndpoint, "", fmt.Sprintf(`{"paymentId":%q,"result":"{\"code\":\"1\"}"}`, paymentID))
 
-	got, err := GetProviderRequestObjectFromLog("paycell", paymentID, "result")
+	got, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "result")
 	if err != nil {
-		t.Fatalf("GetProviderRequestObjectFromLog: %v", err)
+		t.Fatalf("GetPaymentRequestObjectFromLog: %v", err)
 	}
-	// The newest row holding the key wins, and the object comes back whole from that one row.
+	// The newest row holding the object wins, and the object comes back whole from that one row.
 	if !strings.Contains(got, `"newer"`) || !strings.Contains(got, `"code": "0"`) {
 		t.Errorf("got %s, want the newer result object", got)
 	}
 
-	if _, err := GetProviderRequestObjectFromLog("paycell", paymentID, "missing"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "missing"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("missing key: err = %v, want ErrLogValueNotFound", err)
 	}
-	if _, err := GetProviderRequestObjectFromLog("paycell", paymentID+"-none", "result"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetPaymentRequestObjectFromLog("paycell", paymentID+"-none", "result"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("unknown payment: err = %v, want ErrLogValueNotFound", err)
 	}
 }
@@ -203,5 +205,67 @@ func TestGetProviderNestedRequestValueFromLog_NotFoundSentinel(t *testing.T) {
 	// Callers and logs read this text; wrapping the sentinel must not change it.
 	if err.Error() != "nested key providerProvisionRequest.referenceNumber not found" {
 		t.Errorf("message = %q", err.Error())
+	}
+}
+
+// A provision sent from a 3D callback that then failed is logged only on the callback row, whose
+// payment_id LogError blanked; status, cancel and refund must still find it there.
+func TestPaymentLookupsReadTheBlankedCallbackRow(t *testing.T) {
+	requireTestDB(t)
+	paymentID := fmt.Sprintf("blanked-cb-%d", time.Now().UnixNano())
+	insertPaycellLogRowAt(t, Start3DEndpoint, paymentID, `{"getThreeDSessionRequest":{"merchantCode":"9998"}}`)
+	insertPaycellLogRowAt(t, Complete3DEndpoint, "", fmt.Sprintf(
+		`{"paymentId":%q,"providerProvisionRequest":{"referenceNumber":"R-1"},"getThreeDSessionResultResponse":{"mdStatus":"1"}}`, paymentID))
+	// Only callback rows are read by request->>'paymentId'.
+	insertPaycellLogRowAt(t, "/payment/status", "", fmt.Sprintf(
+		`{"paymentId":%q,"providerProvisionRequest":{"referenceNumber":"R-WRONG"}}`, paymentID))
+
+	if _, err := GetProviderNestedRequestValueFromLog("paycell", paymentID, "providerProvisionRequest", "referenceNumber"); !errors.Is(err, ErrLogValueNotFound) {
+		t.Fatalf("payment_id lookup err = %v; the fixture no longer models a blanked callback", err)
+	}
+	if got, err := GetPaymentNestedRequestValueFromLog("paycell", paymentID, "providerProvisionRequest", "referenceNumber"); err != nil || got != "R-1" {
+		t.Errorf("provision reference = %q, %v; want R-1 from the callback row", got, err)
+	}
+	if got, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "getThreeDSessionResultResponse"); err != nil || !strings.Contains(got, `"mdStatus"`) {
+		t.Errorf("3D result = %q, %v; want the callback row's object", got, err)
+	}
+	if got, err := GetPaymentNestedRequestValueFromLog("paycell", paymentID, "getThreeDSessionRequest", "merchantCode"); err != nil || got != "9998" {
+		t.Errorf("start row value = %q, %v; want 9998 through payment_id", got, err)
+	}
+	if _, err := GetPaymentNestedRequestValueFromLog("paycell", paymentID+"-other", "providerProvisionRequest", "referenceNumber"); !errors.Is(err, ErrLogValueNotFound) {
+		t.Errorf("another payment's lookup err = %v, want ErrLogValueNotFound", err)
+	}
+}
+
+// A provider that hangs uses up the request deadline; the error must still land on the log row, or
+// the row keeps no response at all (110 Paycell rows on 2026-12-03).
+func TestLogErrorLandsAfterTheRequestDeadline(t *testing.T) {
+	requireTestDB(t)
+	l := NewDBPaymentLogger(config.App().DB)
+	logID, err := l.LogRequest(context.Background(), 1, "paycell", "POST", "/test", map[string]any{"paymentId": "deadline-test"}, "", "")
+	if err != nil {
+		t.Fatalf("LogRequest: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := config.App().DB.Exec(`DELETE FROM paycell WHERE id = $1`, logID); err != nil {
+			t.Errorf("delete log row %d: %v", logID, err)
+		}
+	})
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := l.LogError(expired, logID, "PROVIDER_ERROR", "provider did not answer", 30000); err != nil {
+		t.Fatalf("LogError with an expired context: %v", err)
+	}
+
+	var code, message string
+	err = config.App().DB.QueryRow(
+		`SELECT coalesce(error_code, ''), coalesce(response->>'message', '') FROM paycell WHERE id = $1`, logID,
+	).Scan(&code, &message)
+	if err != nil {
+		t.Fatalf("read log row: %v", err)
+	}
+	if code != "PROVIDER_ERROR" || message != "provider did not answer" {
+		t.Fatalf("row error_code = %q, message = %q; want the logged error", code, message)
 	}
 }

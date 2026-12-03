@@ -204,6 +204,7 @@ func TestCapabilityServicesLogTheFailureClass(t *testing.T) {
 	}{
 		"refusal":     {&ProviderRefusal{Code: "10223"}, "REFUSED_10223"},
 		"unavailable": {fmt.Errorf("x: %w", ErrProviderUnavailable), "PROVIDER_UNAVAILABLE"},
+		"unreachable": {fmt.Errorf("x: %w", ErrProviderUnreachable), "PROVIDER_UNREACHABLE"},
 		"invalid":     {fmt.Errorf("x: %w", ErrInvalidRequest), "INVALID_REQUEST"},
 		"other":       {errors.New("boom"), "PROVIDER_ERROR"},
 		"long code":   {&ProviderRefusal{Code: strings.Repeat("9", 60)}, "REFUSED_" + strings.Repeat("9", 42)},

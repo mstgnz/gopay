@@ -52,12 +52,26 @@ func (o operationLog) finish(ctx context.Context, providerName string, logID int
 	}
 }
 
+// codeProviderUnreachable marks an error whose request never reached the provider.
+const codeProviderUnreachable = "PROVIDER_UNREACHABLE"
+
+// providerErrorCode is fallback, or codeProviderUnreachable when the provider was never reached, so
+// an outage on our side of the connection is told apart from a provider error by error_code.
+func providerErrorCode(err error, fallback string) string {
+	if errors.Is(err, ErrProviderUnreachable) {
+		return codeProviderUnreachable
+	}
+	return fallback
+}
+
 // logErrorCode names the failure class on the log row, so a refusal and an outage are told apart
 // by a WHERE on error_code.
 func logErrorCode(err error) string {
 	var refusal *ProviderRefusal
 	code := "PROVIDER_ERROR"
 	switch {
+	case errors.Is(err, ErrProviderUnreachable):
+		code = codeProviderUnreachable
 	case errors.As(err, &refusal):
 		code = "REFUSED_" + refusal.Code
 	case errors.Is(err, ErrProviderUnavailable):

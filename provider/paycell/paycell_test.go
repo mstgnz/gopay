@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -476,6 +478,68 @@ func TestPaycellProvider_CreatePayment(t *testing.T) {
 	}
 	if response.Currency != "TRY" {
 		t.Errorf("Expected currency TRY, got %q", response.Currency)
+	}
+}
+
+// 2026-12-03: the card token host answered while tpay dropped GoPay's address. The 3D start must
+// fail as unreachable on either host, so the error chain has to survive every wrap from the HTTP
+// client up.
+func TestCreate3DPaymentWithAHostUnreachable(t *testing.T) {
+	cardHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != endpointGetCardTokenSecure {
+			t.Errorf("Unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(PaycellGetCardTokenSecureResponse{
+			Header:    PaycellResponseHeader{TransactionID: "txn123", ResponseCode: responseCodeSuccess},
+			CardToken: "card-token-123",
+		})
+	}))
+	defer cardHost.Close()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closed := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	unreachable := provider.NewProviderHTTPClient(provider.CreateHTTPClientConfig("http://"+closed, false))
+	cases := []struct {
+		name string
+		cut  func(p *PaycellProvider)
+	}{
+		{"card token host", func(p *PaycellProvider) { p.paymentManagementClient = unreachable }},
+		{"provision host", func(p *PaycellProvider) { p.httpClient = unreachable }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewProvider().(*PaycellProvider)
+			if err := p.Initialize(map[string]string{
+				"username": "test_user", "password": "test_pass", "merchantId": "9998",
+				"secureCode": "test_secure", "environment": "sandbox",
+			}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			pointProviderAtTestServer(p, cardHost.URL)
+			tc.cut(p)
+
+			_, err := p.Create3DPayment(context.Background(), provider.PaymentRequest{
+				TenantID: 1, Amount: 100.50, Currency: "TRY", CallbackURL: "https://consumer.example/cb",
+				Customer: provider.Customer{PhoneNumber: "5551234567"},
+				CardInfo: provider.CardInfo{CardNumber: "5528790000000008", ExpireMonth: "12", ExpireYear: "2030", CVV: "123"},
+			})
+			if !errors.Is(err, provider.ErrProviderUnreachable) {
+				t.Fatalf("err = %v, want ErrProviderUnreachable", err)
+			}
+			if !strings.Contains(err.Error(), closed) {
+				t.Errorf("err = %q, want the unreachable host %s", err, closed)
+			}
+		})
 	}
 }
 

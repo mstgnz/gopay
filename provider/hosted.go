@@ -26,6 +26,10 @@ var (
 	// ErrProviderUnavailable: the provider gave no verdict (transport failure, 5xx, rate limit,
 	// unreadable answer). The operation may or may not have taken effect.
 	ErrProviderUnavailable = errors.New("payment provider unavailable")
+
+	// ErrProviderUnreachable: no connection to the provider was made (DNS, refused, dial or TLS
+	// failure), so the request was never sent and the provider did nothing.
+	ErrProviderUnreachable = errors.New("payment provider unreachable")
 )
 
 // ProviderRefusal is the provider's own answer that it will not do what was asked. Retrying the

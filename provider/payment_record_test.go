@@ -238,12 +238,14 @@ func TestCreatePaymentRecordsTheAttemptAndItsOutcome(t *testing.T) {
 			PaymentEvent{Kind: EventStart, Status: StatusFailed, ErrorCode: "0051", PaymentStatus: StatusFailed, ProviderPaymentID: "P2", LogID: 101}},
 		{"provider error", false, nil, errors.New("timeout"), ChannelCard,
 			PaymentEvent{Kind: EventStart, Status: paymentError, ErrorCode: "PROVIDER_ERROR", PaymentStatus: paymentError, LogID: 101}},
+		{"provider unreachable", true, nil, fmt.Errorf("send: %w", ErrProviderUnreachable), ChannelCard3D,
+			PaymentEvent{Kind: EventStart, Status: paymentError, ErrorCode: "PROVIDER_UNREACHABLE", PaymentStatus: paymentError, LogID: 101}},
 		{"unknown status left unrecorded", false, &PaymentResponse{Success: true, PaymentID: "P3"}, nil, ChannelCard,
 			PaymentEvent{Kind: EventStart, ProviderPaymentID: "P3", LogID: 101}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s, store, p, _ := setupRecorded(t)
+			s, store, p, log := setupRecorded(t)
 			p.resp, p.err = tc.resp, tc.err
 
 			resp, err := s.CreatePayment(recCtx(), recEnv, recProvider, payRequest(tc.use3D))
@@ -258,6 +260,14 @@ func TestCreatePaymentRecordsTheAttemptAndItsOutcome(t *testing.T) {
 			}
 			if evs := store.events[1]; len(evs) != 1 || fmt.Sprint(evs[0]) != fmt.Sprint(tc.want) {
 				t.Errorf("events %+v, want %+v", evs, tc.want)
+			}
+			// The log row and the payments row name the same failure class.
+			var wantCodes []string
+			if tc.err != nil {
+				wantCodes = []string{tc.want.ErrorCode}
+			}
+			if fmt.Sprint(log.errorCodes) != fmt.Sprint(wantCodes) {
+				t.Errorf("log error codes %v, want %v", log.errorCodes, wantCodes)
 			}
 		})
 	}
@@ -361,6 +371,10 @@ func TestCancelAndRefundEvents(t *testing.T) {
 			p.err = errors.New("timeout")
 			_, _ = s.CancelPayment(recCtx(), recEnv, recProvider, CancelRequest{PaymentID: "P1"})
 		}, PaymentEvent{Kind: EventCancel, Status: paymentError, ErrorCode: "PROVIDER_ERROR", LogID: 101}},
+		{"cancel never sent", func(s *PaymentService, p *scriptedProvider) {
+			p.err = fmt.Errorf("send: %w", ErrProviderUnreachable)
+			_, _ = s.CancelPayment(recCtx(), recEnv, recProvider, CancelRequest{PaymentID: "P1"})
+		}, PaymentEvent{Kind: EventCancel, Status: paymentError, ErrorCode: "PROVIDER_UNREACHABLE", LogID: 101}},
 		{"refunded", func(s *PaymentService, p *scriptedProvider) {
 			p.refund = &RefundResponse{Success: true}
 			_, _ = s.RefundPayment(recCtx(), recEnv, recProvider, RefundRequest{PaymentID: "P1", RefundAmount: amount})

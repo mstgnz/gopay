@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,6 +43,17 @@ type HTTPResponse struct {
 	RawBody    string
 }
 
+// Connecting ends before any request byte is sent, so these timeouts cannot cut a call the provider
+// already acted on. Both stay under the handlers' 30 s deadline, so an unreachable host fails with
+// its own dial or TLS error instead of "context deadline exceeded".
+const (
+	providerDialTimeout         = 10 * time.Second
+	providerTLSHandshakeTimeout = 10 * time.Second
+)
+
+// providerDialer makes every provider connection; one shared value, so a test can read its bound.
+var providerDialer = &net.Dialer{Timeout: providerDialTimeout, KeepAlive: 30 * time.Second}
+
 // ProviderHTTPClient provides standardized HTTP operations for payment providers
 type ProviderHTTPClient struct {
 	config *HTTPClientConfig
@@ -55,10 +69,12 @@ func NewProviderHTTPClient(config *HTTPClientConfig) *ProviderHTTPClient {
 	// IdleConnTimeout is http.DefaultTransport's. Without it idle keep-alive connections never
 	// close, and every provider cache refresh builds a new transport that would leave its own behind.
 	transport := &http.Transport{
+		DialContext: providerDialer.DialContext,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: config.InsecureSkipVerify,
 		},
-		IdleConnTimeout: 90 * time.Second,
+		TLSHandshakeTimeout: providerTLSHandshakeTimeout,
+		IdleConnTimeout:     90 * time.Second,
 	}
 
 	client := &http.Client{
@@ -198,9 +214,21 @@ func (c *ProviderHTTPClient) sendRequest(ctx context.Context, req *HTTPRequest, 
 		httpReq.Header.Set("Content-Type", contentType)
 	}
 
-	// Send request
+	// Unreachable: the client tried to reach the host (DNS or connect) and never got a connection, so
+	// not one byte reached the provider. Once connected, a failure leaves the outcome unknown. A failure
+	// before any attempt (bad header, ended context) is ours, not the network's.
+	var attempted, connected atomic.Bool
+	httpReq = httpReq.WithContext(httptrace.WithClientTrace(httpReq.Context(), &httptrace.ClientTrace{
+		DNSStart:     func(httptrace.DNSStartInfo) { attempted.Store(true) },
+		ConnectStart: func(string, string) { attempted.Store(true) },
+		GotConn:      func(httptrace.GotConnInfo) { connected.Store(true) },
+	}))
+
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
+		if attempted.Load() && !connected.Load() {
+			return nil, fmt.Errorf("%w: could not connect to %s, the request was not sent: %w", ErrProviderUnreachable, httpReq.URL.Host, err)
+		}
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()

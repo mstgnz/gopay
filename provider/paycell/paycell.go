@@ -156,7 +156,8 @@ type PaycellProvider struct {
 // paymentLogReader reads values back out of a payment's log rows, plus the phase of its callback. A
 // value no row holds is an error wrapping provider.ErrLogValueNotFound.
 type paymentLogReader interface {
-	// value is the recursive any-depth lookup; nested and object read one exact path.
+	// value is the recursive any-depth lookup; nested and object read one exact path, from the
+	// 3D callback row too when its payment_id was blanked.
 	value(paymentID, key string) (string, error)
 	nested(paymentID, parentKey, childKey string) (string, error)
 	object(paymentID, key string) (string, error)
@@ -173,12 +174,14 @@ func (dbLogReader) value(paymentID, key string) (string, error) {
 	return provider.GetProviderRequestFromLogWithPaymentID("paycell", paymentID, key)
 }
 
+// nested and object also read the 3D callback row: a provision sent from a failed callback is logged
+// only there.
 func (dbLogReader) nested(paymentID, parentKey, childKey string) (string, error) {
-	return provider.GetProviderNestedRequestValueFromLog("paycell", paymentID, parentKey, childKey)
+	return provider.GetPaymentNestedRequestValueFromLog("paycell", paymentID, parentKey, childKey)
 }
 
 func (dbLogReader) object(paymentID, key string) (string, error) {
-	return provider.GetProviderRequestObjectFromLog("paycell", paymentID, key)
+	return provider.GetPaymentRequestObjectFromLog("paycell", paymentID, key)
 }
 
 func (dbLogReader) callbackRequest(paymentID string) (string, error) {
@@ -710,8 +713,8 @@ func (p *PaycellProvider) statusWithoutProvision(ctx context.Context, paymentID 
 		return nil, fmt.Errorf("failed to get 3D result: %s %w", paymentID, err)
 	}
 
-	// A failed callback's row has a blanked payment_id, so the lookups above cannot see its result
-	// or provision. Once it got a successful 3D result or sent a provision, money may have moved.
+	// The lookups above read the callback row too, so this is a guard: a callback that got a successful
+	// 3D result or sent a provision may have moved money. A logged callback also rules out expiry below.
 	callbackJSON, err := p.logs().callbackRequest(paymentID)
 	callbackLogged := err == nil
 	switch {
@@ -1214,12 +1217,12 @@ func (p *PaycellProvider) getCardTokenSecure(ctx context.Context, request provid
 
 	resp, err := p.paymentManagementClient.SendJSON(ctx, httpReq)
 	if err != nil {
-		return "", fmt.Errorf("failed to send card token request: %v", err)
+		return "", fmt.Errorf("failed to send card token request: %w", err)
 	}
 
 	var cardTokenResp PaycellGetCardTokenSecureResponse
 	if err := p.paymentManagementClient.ParseJSONResponse(resp, &cardTokenResp); err != nil {
-		return "", fmt.Errorf("failed to unmarshal card token response: %v. Response body: %s", err, resp.RawBody)
+		return "", fmt.Errorf("failed to unmarshal card token response: %w. Response body: %s", err, resp.RawBody)
 	}
 
 	// Check for success

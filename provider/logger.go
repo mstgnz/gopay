@@ -203,7 +203,10 @@ func (l *DBPaymentLogger) logResponse(ctx context.Context, logID int64, response
 		WHERE id = $9
 	`, tableName)
 
-	result, err := l.db.ExecContext(ctx, query, string(responseJSON), status, errorCode, amount, currency, processingMs, paymentID, transactionID, logID)
+	// The provider call can use up the request deadline, and the outcome must still reach the row.
+	writeCtx, cancel := afterProvider(ctx)
+	defer cancel()
+	result, err := l.db.ExecContext(writeCtx, query, string(responseJSON), status, errorCode, amount, currency, processingMs, paymentID, transactionID, logID)
 	if err != nil {
 		return fmt.Errorf("failed to update response in %s table for log ID %d: %w", tableName, logID, err)
 	}
@@ -450,19 +453,22 @@ func GetProviderRequestFromLogWithPaymentID(providerName string, paymentID strin
 // the lookup itself failed and says nothing about the payment.
 var ErrLogValueNotFound = errors.New("not found")
 
-// GetProviderRequestObjectFromLog returns the JSON text of request->key from the most recent log
-// row for paymentID that has it. Reading the object whole keeps its fields from one row.
-func GetProviderRequestObjectFromLog(providerName, paymentID, key string) (string, error) {
+// GetPaymentRequestObjectFromLog returns the JSON text of the object request->key from the most
+// recent log row of paymentID, its 3D callback rows included (see GetPaymentNestedRequestValueFromLog).
+// Reading the object whole keeps its fields from one row. Only an object matches: a callback row also
+// holds the payer's form fields at the top level, always as strings, so a payer cannot supply one.
+func GetPaymentRequestObjectFromLog(providerName, paymentID, key string) (string, error) {
+	where, args := paymentRows(true, []any{paymentID, key})
 	query := fmt.Sprintf(`
 		SELECT request ->> $2
 		FROM %s
-		WHERE payment_id = $1 AND request ->> $2 IS NOT NULL
+		WHERE %s AND jsonb_typeof(request -> $2) = 'object'
 		ORDER BY id DESC
 		LIMIT 1;
-	`, providerName)
+	`, providerName, where)
 
 	var result sql.NullString
-	err := config.App().DB.QueryRow(query, paymentID, key).Scan(&result)
+	err := config.App().DB.QueryRow(query, args...).Scan(&result)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("key %s %w", key, ErrLogValueNotFound)
@@ -474,6 +480,17 @@ func GetProviderRequestObjectFromLog(providerName, paymentID, key string) (strin
 	}
 
 	return result.String, nil
+}
+
+// paymentRows selects a payment's log rows by payment_id, passed as $1. withCallback adds its 3D
+// callback rows by request->>'paymentId', because LogError blanks payment_id when a callback fails;
+// Complete3DEndpoint is then appended to args as the next placeholder.
+func paymentRows(withCallback bool, args []any) (string, []any) {
+	if !withCallback {
+		return `payment_id = $1`, args
+	}
+	args = append(args, Complete3DEndpoint)
+	return fmt.Sprintf(`(payment_id = $1 OR (endpoint = $%d AND request ->> 'paymentId' = $1))`, len(args)), args
 }
 
 // Complete3DEndpoint is the endpoint recorded on a 3D callback's log row.
@@ -552,16 +569,28 @@ func GetThreeDCallbackRequest(providerName, paymentID string) (string, error) {
 // and providerInquireRequest) cannot shadow the intended value. When several log rows share the
 // paymentID, the most recent row that actually contains the path wins.
 func GetProviderNestedRequestValueFromLog(providerName, paymentID, parentKey, childKey string) (string, error) {
+	return nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey, false)
+}
+
+// GetPaymentNestedRequestValueFromLog is GetProviderNestedRequestValueFromLog that also reads the
+// payment's 3D callback rows. A provision sent from a callback that then failed is logged only on that
+// row, whose payment_id LogError blanked; without it status, cancel and refund cannot find the provision.
+func GetPaymentNestedRequestValueFromLog(providerName, paymentID, parentKey, childKey string) (string, error) {
+	return nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey, true)
+}
+
+func nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey string, withCallback bool) (string, error) {
+	where, args := paymentRows(withCallback, []any{paymentID, parentKey, childKey})
 	query := fmt.Sprintf(`
 		SELECT request -> $2 ->> $3
 		FROM %s
-		WHERE payment_id = $1 AND request -> $2 ->> $3 IS NOT NULL
+		WHERE %s AND request -> $2 ->> $3 IS NOT NULL
 		ORDER BY id DESC
 		LIMIT 1;
-	`, providerName)
+	`, providerName, where)
 
 	var result sql.NullString
-	err := config.App().DB.QueryRow(query, paymentID, parentKey, childKey).Scan(&result)
+	err := config.App().DB.QueryRow(query, args...).Scan(&result)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("nested key %s.%s %w", parentKey, childKey, ErrLogValueNotFound)

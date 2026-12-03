@@ -66,7 +66,7 @@ func (s *CardService) finishLog(ctx context.Context, logID int64, start time.Tim
 	}
 	ms := time.Since(start).Milliseconds()
 	if opErr != nil {
-		if err := s.logger.LogError(ctx, logID, "CARD_ERROR", opErr.Error(), ms); err != nil {
+		if err := s.logger.LogError(ctx, logID, providerErrorCode(opErr, "CARD_ERROR"), opErr.Error(), ms); err != nil {
 			logger.Warn("Failed to log card error", logger.LogContext{Fields: map[string]any{"log_id": logID, "error": err.Error()}})
 		}
 		return
