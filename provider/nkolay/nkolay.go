@@ -61,6 +61,18 @@ const (
 
 	// paymentListMaxDays is the widest PaymentList window Nkolay serves (one month).
 	paymentListMaxDays = 30
+
+	// CancelRefundPayment's "type" values.
+	operationTypeCancel = "cancel"
+	operationTypeRefund = "refund"
+
+	// listTrxDateLayout is PaymentList's TRX_DATE; trxDateLayout is CancelRefundPayment's trxDate
+	// ("yyyy.aa.gg" in the documentation: year, month, day).
+	listTrxDateLayout = "02.01.2006 15:04:05"
+	trxDateLayout     = "2006.01.02"
+
+	// maxLoggedBody bounds an unreadable answer copied to the log row.
+	maxLoggedBody = 2000
 )
 
 // nkolayLocation is the zone of PaymentList's DD.MM.YYYY dates. Turkey has been UTC+3 with no DST
@@ -74,7 +86,8 @@ var callbackHashFields = []string{
 	"RND", "INSTALLMENT", "AUTHORIZATION_AMOUNT", "CURRENCY_CODE",
 }
 
-// errPaymentNotListed means PaymentList holds no sales row for the clientRefCode.
+// errPaymentNotListed means PaymentList holds no sale for the clientRefCode: no SALES row and no
+// successful CANCEL row standing for one.
 var errPaymentNotListed = errors.New("nkolay: payment not found in payment list")
 
 // listError is a PaymentList answer whose RESPONSE_CODE is not "2".
@@ -102,6 +115,10 @@ type NkolayProvider struct {
 	clientRefLookup func(referenceCode string) (string, error)
 	// threeDStartLookup reads what GoPay answered to the 3D start of a payment id.
 	threeDStartLookup func(ctx context.Context, paymentID string) (provider.LoggedOutcome, error)
+
+	// logWriter is nil in production, where logRequest writes through config.App(); tests set it,
+	// because that call needs a database.
+	logWriter func(key string, payload map[string]any, logID int64)
 }
 
 // NewProvider creates a new Nkolay payment provider
@@ -424,7 +441,8 @@ func (p *NkolayProvider) GetPaymentStatus(ctx context.Context, request provider.
 
 	var transactionID string
 	for _, it := range items {
-		if strings.EqualFold(it.transactionType, "sales") {
+		// After a cancel the sale's row is a CANCEL row with the payment's REFERENCE_CODE.
+		if strings.EqualFold(it.transactionType, "sales") || it.referenceCode == request.PaymentID {
 			transactionID = it.referenceCode
 			break
 		}
@@ -574,11 +592,12 @@ func paymentListWindow(clientRefCode string, now time.Time) (start, end time.Tim
 // paymentListItem holds the LIST fields GoPay reads. Items are decoded through a map so a field
 // whose JSON type differs from the documented one does not fail the whole answer.
 type paymentListItem struct {
-	referenceCode   string
-	clientRefCode   string
-	transactionType string
-	status          string
-	trxDate         string
+	referenceCode     string
+	clientRefCode     string
+	transactionType   string
+	status            string
+	trxDate           string
+	transactionAmount string
 }
 
 // parsePaymentList reads a PaymentList answer. Nkolay wraps it as {"id":"","result":{...}}. Queried
@@ -591,13 +610,8 @@ func parsePaymentList(body []byte) ([]paymentListItem, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unreadable payment list response: %w", err)
 	}
-	switch result := raw["result"].(type) {
-	case map[string]any:
-		raw = result
-	case string:
-		if raw, err = decodeJSONObject([]byte(result)); err != nil {
-			return nil, fmt.Errorf("unreadable payment list result: %w", err)
-		}
+	if raw, err = unwrapResult(raw); err != nil {
+		return nil, fmt.Errorf("unreadable payment list result: %w", err)
 	}
 
 	if code := listField(raw, "RESPONSE_CODE"); code != responseCodeOK {
@@ -616,18 +630,34 @@ func parsePaymentList(body []byte) ([]paymentListItem, error) {
 			continue
 		}
 		items = append(items, paymentListItem{
-			referenceCode:   listField(m, "REFERENCE_CODE"),
-			clientRefCode:   listField(m, "CLIENT_REFERENCE_CODE"),
-			transactionType: listField(m, "TRANSACTION_TYPE"),
-			status:          listField(m, "STATUS"),
-			trxDate:         listField(m, "TRX_DATE"),
+			referenceCode:     listField(m, "REFERENCE_CODE"),
+			clientRefCode:     listField(m, "CLIENT_REFERENCE_CODE"),
+			transactionType:   listField(m, "TRANSACTION_TYPE"),
+			status:            listField(m, "STATUS"),
+			trxDate:           listField(m, "TRX_DATE"),
+			transactionAmount: listField(m, "TRANSACTION_AMOUNT"),
 		})
 	}
 	return items, nil
 }
 
+// unwrapResult returns the answer object: the "result" member when it wraps one, as an object or
+// JSON-encoded as a string, otherwise raw itself.
+func unwrapResult(raw map[string]any) (map[string]any, error) {
+	switch result := raw["result"].(type) {
+	case map[string]any:
+		return result, nil
+	case string:
+		return decodeJSONObject([]byte(result))
+	default:
+		return raw, nil
+	}
+}
+
 // statusFromListItems derives one status from the rows of a clientRefCode. When the REFERENCE_CODE
 // is known only that sale counts. A successful cancel or refund on the same code outranks the sale.
+// A successful CANCEL row carrying the sale's REFERENCE_CODE (any successful CANCEL row of the
+// clientRefCode when the REFERENCE_CODE is not known) is the sale itself, cancelled.
 // CANCELP and REFUNDP rows are ignored: their meaning is not documented.
 func statusFromListItems(items []paymentListItem, clientRefCode, referenceCode string, flowOver bool) (provider.PaymentStatus, []paymentListItem, error) {
 	var matched []paymentListItem
@@ -658,6 +688,11 @@ func statusFromListItems(items []paymentListItem, clientRefCode, referenceCode s
 			}
 		case "cancel":
 			cancelled = cancelled || success
+			// A cancel turns the sale's own row into CANCEL (sandbox, 2026-12-03); that row then stands for the sale.
+			if success && (referenceCode == "" || it.referenceCode == referenceCode) {
+				sale = true
+				status = provider.StatusSuccessful
+			}
 		case "refund":
 			refunded = refunded || success
 		default:
@@ -746,104 +781,251 @@ func hashV2(parts ...string) string {
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
-// CancelPayment cancels a payment (same day cancellation)
+// CancelPayment voids a sale on the day it was taken (CancelRefundPayment, type cancel). Only
+// responseCode 2 cancels it; another code is Nkolay's refusal, and an answer without a code is an
+// error, because whether the bank acted is then unknown.
 func (p *NkolayProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
 		return nil, errors.New("nkolay: paymentID is required")
 	}
+	p.logID = request.LogID
 
-	systemTime, err := provider.GetProviderRequestFromLogWithPaymentID("nkolay", request.PaymentID, "systemTime")
+	sale, err := p.saleForOperation(ctx, request.PaymentID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get systemTime: %s %w", request.PaymentID, err)
+		return nil, fmt.Errorf("nkolay: cancel not sent: %w", err)
 	}
-
-	// Convert systemTime from "2025-07-23T11:30:21.163704+03" to "2025.07.23" format
-	trxDate, err := p.formatDateForNkolay(systemTime)
-	if err != nil {
-		return nil, fmt.Errorf("failed to format trxDate: %w", err)
-	}
-
-	formData := map[string]string{
-		"sx":            p.sxCancel,
-		"referenceCode": request.PaymentID,
-		"type":          "cancel",
-		"trxDate":       trxDate,
-		"resultUrl":     "json",
-	}
-
-	// Generate hash: sx+referenceCode+type+trxDate+secretkey
-	input := formData["sx"] + formData["referenceCode"] + formData["type"] + formData["trxDate"] + p.secretKey
-	formData["hashData"] = p.generateSHA1Hash(input)
-
-	responseBody, err := p.doNkolayFormRequest(ctx, endpointCancelRefund, formData)
+	answer, err := p.sendCancelRefund(ctx, operationTypeCancel, request.PaymentID, sale.amount, sale.trxDate)
 	if err != nil {
 		return nil, fmt.Errorf("nkolay: failed to cancel payment: %w", err)
 	}
 
-	return &provider.PaymentResponse{
-		PaymentID:  request.PaymentID,
-		Success:    strings.Contains(string(responseBody), "SUCCESS"),
-		Status:     provider.StatusCancelled,
-		Message:    "Payment cancellation processed",
-		SystemTime: timePtr(time.Now()),
-		ProviderResponse: map[string]any{
-			"raw_response": string(responseBody),
-		},
-	}, nil
+	response := &provider.PaymentResponse{
+		Success:          answer.ok(),
+		Status:           provider.StatusCancelled,
+		Message:          answer.message,
+		PaymentID:        request.PaymentID,
+		TransactionID:    answer.referenceCode,
+		Amount:           sale.amountValue,
+		Currency:         defaultCurrency,
+		SystemTime:       timePtr(time.Now()),
+		ProviderResponse: answer.summary(),
+	}
+	if !answer.ok() {
+		response.Status = provider.StatusFailed
+		response.ErrorCode = answer.errorCode
+	}
+	if response.Message == "" {
+		response.Message = "Nkolay refused the cancel"
+		if answer.ok() {
+			response.Message = "Payment cancelled"
+		}
+	}
+	return response, nil
 }
 
-// RefundPayment issues a refund for a payment
+// RefundPayment returns an amount of a sale to the card on a later day (CancelRefundPayment, type
+// refund). The verdict is read as in CancelPayment. Whether the amount fits the sale is Nkolay's to
+// decide: the card may have paid Nkolay's commission on top of the sale amount.
 func (p *NkolayProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
 		return nil, errors.New("nkolay: paymentID is required")
 	}
-
-	systemTime, err := provider.GetProviderRequestFromLogWithPaymentID("nkolay", request.PaymentID, "systemTime")
-	if err != nil {
-		return nil, fmt.Errorf("failed to get systemTime: %s %w", request.PaymentID, err)
-	}
-
-	// Convert systemTime from "2025-07-23T11:30:21.163704+03" to "2025.07.23" format
-	trxDate, err := p.formatDateForNkolay(systemTime)
-	if err != nil {
-		return nil, fmt.Errorf("failed to format trxDate: %w", err)
-	}
-
-	refundAmount := request.RefundAmount
+	// The kuruş the refund guard records is what is sent and answered.
+	refundAmount := float64(provider.MinorUnits(request.RefundAmount)) / 100
 	if refundAmount <= 0 {
 		return nil, errors.New("nkolay: refund amount must be greater than 0")
 	}
+	p.logID = request.LogID
 
-	formData := map[string]string{
-		"sx":            p.sxCancel,
-		"referenceCode": request.PaymentID,
-		"type":          "refund",
-		"trxDate":       trxDate,
-		"amount":        fmt.Sprintf("%.2f", refundAmount),
-		"resultUrl":     "json",
+	sale, err := p.saleForOperation(ctx, request.PaymentID)
+	if err != nil {
+		return nil, fmt.Errorf("nkolay: refund not sent: %w", err)
 	}
-
-	// Generate hash: sx+referenceCode+type+amount+trxDate+secretkey
-	input := formData["sx"] + formData["referenceCode"] + formData["type"] + formData["amount"] + formData["trxDate"] + p.secretKey
-	formData["hashData"] = p.generateSHA1Hash(input)
-
-	responseBody, err := p.doNkolayFormRequest(ctx, endpointCancelRefund, formData)
+	answer, err := p.sendCancelRefund(ctx, operationTypeRefund, request.PaymentID, formatAmount(refundAmount), sale.trxDate)
 	if err != nil {
 		return nil, fmt.Errorf("nkolay: failed to refund payment: %w", err)
 	}
 
-	return &provider.RefundResponse{
-		Success:      strings.Contains(string(responseBody), "SUCCESS"),
-		RefundID:     fmt.Sprintf("refund_%s_%d", request.PaymentID, time.Now().Unix()),
+	response := &provider.RefundResponse{
+		Success:      answer.ok(),
+		RefundID:     answer.referenceCode,
 		PaymentID:    request.PaymentID,
+		Status:       "refunded",
 		RefundAmount: refundAmount,
-		Status:       "processed",
-		Message:      "Refund processed",
+		Message:      answer.message,
 		SystemTime:   timePtr(time.Now()),
-		RawResponse: map[string]any{
-			"raw_response": string(responseBody),
-		},
-	}, nil
+		RawResponse:  answer.summary(),
+	}
+	if !answer.ok() {
+		response.Status = "failed"
+		response.ErrorCode = answer.errorCode
+	}
+	if response.Message == "" {
+		response.Message = "Nkolay refused the refund"
+		if answer.ok() {
+			response.Message = "Payment refunded"
+		}
+	}
+	return response, nil
+}
+
+// listedSale is the sale a cancel or refund targets, as PaymentList holds it.
+type listedSale struct {
+	trxDate     string  // the sale's day, as CancelRefundPayment's trxDate
+	amount      string  // the sale amount, in the form the sale was sent
+	amountValue float64 // the same amount, for the response
+}
+
+// saleForOperation reads the sale a cancel or refund targets from PaymentList, Nkolay's own record of
+// the day it took the sale and the amount it was sent. It also shows the sale succeeded. A miss stops
+// the operation before anything is sent.
+func (p *NkolayProvider) saleForOperation(ctx context.Context, referenceCode string) (listedSale, error) {
+	if strings.HasPrefix(referenceCode, clientRefPrefix) {
+		// GoPay holds no Nkolay reference code for this start; every such id seen so far was a start Nkolay rejected.
+		return listedSale{}, errors.New("the payment has no Nkolay reference code")
+	}
+	status, items, err := p.paymentStatusFromList(ctx, referenceCode, true)
+	if err != nil {
+		return listedSale{}, err
+	}
+	if status == provider.StatusCancelled {
+		return listedSale{}, errors.New("the payment is already cancelled")
+	}
+
+	for _, it := range items {
+		if !strings.EqualFold(it.transactionType, "sales") || it.referenceCode != referenceCode ||
+			!strings.EqualFold(it.status, listStatusSuccess) {
+			continue
+		}
+		taken, err := time.ParseInLocation(listTrxDateLayout, it.trxDate, nkolayLocation)
+		if err != nil {
+			return listedSale{}, fmt.Errorf("unreadable sale TRX_DATE %q: %w", it.trxDate, err)
+		}
+		amount, err := strconv.ParseFloat(it.transactionAmount, 64)
+		if err != nil || provider.MinorUnits(amount) <= 0 {
+			return listedSale{}, fmt.Errorf("unreadable sale TRANSACTION_AMOUNT %q", it.transactionAmount)
+		}
+		return listedSale{trxDate: taken.Format(trxDateLayout), amount: formatAmount(amount), amountValue: amount}, nil
+	}
+	return listedSale{}, errors.New("no successful sale is listed for the payment")
+}
+
+// formatAmount writes an amount as Nkolay takes it, TRY with two decimals, rounded to the kuruş the
+// refund guard records.
+func formatAmount(amount float64) string {
+	return strconv.FormatFloat(float64(provider.MinorUnits(amount))/100, 'f', 2, 64)
+}
+
+// sendCancelRefund calls CancelRefundPayment with the documented fields and hashDatav2. The request
+// and the answer go to the operation's log row under their own keys: the clientRefCode lookup reads
+// "providerRequest" from every row of the payment, so this row must not carry one.
+func (p *NkolayProvider) sendCancelRefund(ctx context.Context, operationType, referenceCode, amount, trxDate string) (cancelRefundAnswer, error) {
+	form := map[string]string{
+		"sx":            p.sxCancel,
+		"referenceCode": referenceCode,
+		"type":          operationType,
+		"amount":        amount,
+		"trxDate":       trxDate,
+	}
+	form["hashDatav2"] = hashV2(form["sx"], referenceCode, operationType, amount, trxDate, p.secretKey)
+	if logged, err := provider.StructToMap(form); err == nil {
+		p.logRequest("providerCancelRefundRequest", logged)
+	}
+
+	body, err := p.doNkolayFormRequest(ctx, endpointCancelRefund, form)
+	if err != nil {
+		return cancelRefundAnswer{}, err
+	}
+	answer, err := parseCancelRefundAnswer(body)
+	if err != nil {
+		logged := string(body)
+		if len(logged) > maxLoggedBody {
+			logged = logged[:maxLoggedBody]
+		}
+		p.logRequest("providerCancelRefundResponse", map[string]any{"body": logged})
+		return cancelRefundAnswer{}, err
+	}
+	p.logRequest("providerCancelRefundResponse", answer.fields)
+	return answer, nil
+}
+
+// cancelRefundAnswer is a CancelRefundPayment answer. The documentation names only responseCode, 2 for
+// success; the other fields are read under the names Nkolay's other answers use.
+type cancelRefundAnswer struct {
+	code, errorCode, message, referenceCode string
+	fields                                  map[string]any // the whole answer, for the log row
+}
+
+func (a cancelRefundAnswer) ok() bool { return a.code == responseCodeOK }
+
+// summary is what the consumer gets back: the verdict fields, not the whole answer.
+func (a cancelRefundAnswer) summary() map[string]any {
+	return map[string]any{
+		"responseCode":  a.code,
+		"errorCode":     a.errorCode,
+		"message":       a.message,
+		"referenceCode": a.referenceCode,
+	}
+}
+
+// parseCancelRefundAnswer reads the verdict from an answer that is bare, wrapped in "result", or
+// JSON-encoded as a string, as PaymentList's answers are. Without a response code it is an error and
+// never a refusal: a refusal tells the consumer that nothing moved.
+func parseCancelRefundAnswer(body []byte) (cancelRefundAnswer, error) {
+	raw, err := decodeJSONObject(body)
+	if err != nil {
+		return cancelRefundAnswer{}, fmt.Errorf("unreadable cancel/refund response: %w", err)
+	}
+	if raw, err = unwrapResult(raw); err != nil {
+		return cancelRefundAnswer{}, fmt.Errorf("unreadable cancel/refund result: %w", err)
+	}
+
+	answer := cancelRefundAnswer{
+		code:          firstListField(raw, "RESPONSE_CODE", "responseCode"),
+		referenceCode: firstListField(raw, "REFERENCE_CODE", "referenceCode"),
+		fields:        raw,
+	}
+	if answer.code == "" {
+		return cancelRefundAnswer{}, errors.New("cancel/refund response carries no response code")
+	}
+	if answer.ok() {
+		answer.message = firstListField(raw, "RESPONSE_DATA", "responseData")
+		return answer, nil
+	}
+	answer.errorCode = firstListField(raw, "ERROR_CODE", "errorCode")
+	if answer.errorCode == "" {
+		answer.errorCode = answer.code
+	}
+	answer.message = firstListField(raw, "ERROR_MESSAGE", "errorMessage", "RESPONSE_DATA", "responseData")
+	return answer, nil
+}
+
+// firstListField is the first of keys that holds a value.
+func firstListField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v := listField(m, key); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// logRequest writes payload under key on the request's log row. A failed write is logged and the
+// operation goes on: by then it may have reached the bank.
+func (p *NkolayProvider) logRequest(key string, payload map[string]any) {
+	if p.logWriter != nil {
+		p.logWriter(key, payload, p.logID)
+		return
+	}
+	if p.logID <= 0 {
+		return
+	}
+	if err := provider.AddProviderRequestToClientRequest("nkolay", key, payload, p.logID); err != nil {
+		logger.Warn("Failed to write the Nkolay "+key+" to its log row", logger.LogContext{
+			Provider: "nkolay",
+			Fields:   map[string]any{"log_id": p.logID, "error": err.Error()},
+		})
+	}
 }
 
 // ValidateWebhook validates incoming webhook notifications
@@ -1199,24 +1381,6 @@ func (p *NkolayProvider) parsePaymentResponse(responseBody []byte, paymentID str
 	}
 
 	return response, nil
-}
-
-// formatDateForNkolay converts systemTime from "2025-07-23T11:30:21.163704+03" to "2025.07.23" format
-func (p *NkolayProvider) formatDateForNkolay(systemTime string) (string, error) {
-	// Parse the systemTime which is in format "2025-07-23T11:30:21.163704+03"
-	// We want to extract just the date part and format as "2025.07.23"
-
-	// Split on the first 'T' to keep just the date part
-	datepart, _, _ := strings.Cut(systemTime, "T")
-
-	// Parse the date part "2025-07-23"
-	parsedTime, err := time.Parse("2006-01-02", datepart)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse date %s: %w", datepart, err)
-	}
-
-	// Format as "2025.07.23"
-	return parsedTime.Format("2006.01.02"), nil
 }
 
 // timePtr returns a pointer to the given time

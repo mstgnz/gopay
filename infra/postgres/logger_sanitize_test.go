@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 )
@@ -193,22 +194,32 @@ func TestSanitizeForLogNoCleartextSecrets(t *testing.T) {
 }
 
 func TestSanitizeForLogRedactsNkolaySx(t *testing.T) {
-	got := SanitizeForLog(map[string]any{
-		"sx":            "118591467|fixture-token",
-		"sxList":        "118591467|fixture-token|list",
-		"sxCancel":      "118591467|fixture-token|cancel",
+	kept := map[string]any{
 		"clientRefCode": "gopay_1",
-		"systemTime":    "2025-07-23T11:30:21.163704+03",
-	})
+		// The rest of the CancelRefundPayment form, so the operation's log row shows what was sent.
+		"referenceCode": "IKSIRPF1",
+		"type":          "refund",
+		"amount":        "300.50",
+		"trxDate":       "2026.07.28",
+		"hashDatav2":    "fixture-hash",
+	}
+	logged := map[string]any{
+		"sx":       "118591467|fixture-token",
+		"sxList":   "118591467|fixture-token|list",
+		"sxCancel": "118591467|fixture-token|cancel",
+	}
+	maps.Copy(logged, kept)
+	got := SanitizeForLog(logged)
 
 	for _, key := range []string{"sx", "sxList", "sxCancel"} {
 		if got[key] != "***REDACTED***" {
 			t.Errorf("%s = %v, want ***REDACTED***", key, got[key])
 		}
 	}
-	// nkolay cancel and refund read systemTime back out of the log.
-	if got["systemTime"] != "2025-07-23T11:30:21.163704+03" || got["clientRefCode"] != "gopay_1" {
-		t.Errorf("non-secret fields altered: %+v", got)
+	for k, v := range kept {
+		if got[k] != v {
+			t.Errorf("%s = %v, want %v unchanged", k, got[k], v)
+		}
 	}
 }
 

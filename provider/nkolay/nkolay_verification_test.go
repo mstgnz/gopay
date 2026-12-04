@@ -258,6 +258,8 @@ func TestGetPaymentStatus_MapsListStatus(t *testing.T) {
 			listRow("IKSIRPF1", clientRef, "SALES", "SUCCESS"),
 			listRow("IKSIRPF9", clientRef, "CANCEL", "ERROR"),
 		), provider.StatusSuccessful, true},
+		// The sandbox (2026-12-03) lists a cancelled sale as its own row turned into CANCEL.
+		{"sale row turned into a cancel", listAnswer(listRow("IKSIRPF1", clientRef, "CANCEL", "SUCCESS")), provider.StatusCancelled, false},
 		{"bare documentation shape with numeric code", `{"RESPONSE_CODE":2,"LIST":[` + listRow("IKSIRPF1", clientRef, "SALES", "SUCCESS") + `]}`, provider.StatusSuccessful, true},
 		// The sandbox and production answer a clientRefCode query with the whole body as a JSON string.
 		{"body JSON-encoded as a string", jsonString(listAnswer(listRow("IKSIRPF1", clientRef, "SALES", "SUCCESS"))), provider.StatusSuccessful, true},
@@ -274,6 +276,25 @@ func TestGetPaymentStatus_MapsListStatus(t *testing.T) {
 				t.Errorf("status %s success %v, want %s/%v", resp.Status, resp.Success, tt.wantStatus, tt.wantSuccess)
 			}
 		})
+	}
+}
+
+func TestGetPaymentStatus_CancelledSaleRow(t *testing.T) {
+	clientRef := fmt.Sprintf("gopay_%d", time.Now().Add(-2*time.Hour).UnixNano())
+	p, _ := newListProvider(t, func(url.Values) (int, string) {
+		return http.StatusOK, listAnswer(listRow("IKSIRPF1", clientRef, "CANCEL", "SUCCESS"))
+	}, lookupReturning(clientRef))
+
+	resp, err := p.GetPaymentStatus(context.Background(), provider.GetPaymentStatusRequest{PaymentID: "IKSIRPF1"})
+	if err != nil {
+		t.Fatalf("GetPaymentStatus: %v", err)
+	}
+	if resp.Status != provider.StatusCancelled || resp.Success || resp.TransactionID != "IKSIRPF1" {
+		t.Errorf("status %s success %v transactionId %q, want cancelled/false/IKSIRPF1", resp.Status, resp.Success, resp.TransactionID)
+	}
+	rows, _ := resp.ProviderResponse.(map[string]any)["transactions"].([]map[string]string)
+	if len(rows) != 1 || rows[0]["transactionType"] != "CANCEL" {
+		t.Errorf("transactions %v, want the CANCEL row", rows)
 	}
 }
 
@@ -306,6 +327,9 @@ func TestGetPaymentStatus_ErrorsInsteadOfGuessing(t *testing.T) {
 		{"hash rejected, result as a JSON string", http.StatusOK, hashErrorAnswer, lookupReturning(clientRef), "hashData error"},
 		{"only another payment's sale", http.StatusOK, listAnswer(listRow("IKSIRPF2", clientRef, "SALES", "SUCCESS")), lookupReturning(clientRef), errPaymentNotListed.Error()},
 		{"only a row for another clientRefCode", http.StatusOK, listAnswer(listRow("IKSIRPF1", "gopay_2", "SALES", "SUCCESS")), lookupReturning(clientRef), errPaymentNotListed.Error()},
+		{"only another payment's cancel", http.StatusOK, listAnswer(listRow("IKSIRPF2", clientRef, "CANCEL", "SUCCESS")), lookupReturning(clientRef), errPaymentNotListed.Error()},
+		// What a failed cancel lists is undocumented; it is not read as a sale.
+		{"only a failed cancel of this payment", http.StatusOK, listAnswer(listRow("IKSIRPF1", clientRef, "CANCEL", "ERROR")), lookupReturning(clientRef), errPaymentNotListed.Error()},
 		{"unknown reference code", http.StatusOK, listAnswer(), func(string) (string, error) { return "", errors.New("nested key not found") }, "no clientRefCode recorded"},
 		{"HTTP failure", http.StatusBadGateway, "bad gateway", lookupReturning(clientRef), "HTTP error 502"},
 		{"unreadable body", http.StatusOK, "<html>maintenance</html>", lookupReturning(clientRef), "unreadable payment list response"},
@@ -569,13 +593,18 @@ func jsonString(s string) string {
 }
 
 // TestIntegration_PaymentListSandbox runs GetPaymentStatus against the Nkolay sandbox with the public
-// test merchant. It needs a 3D sale completed there first:
+// test merchant. It needs a 3D sale completed there first; NKOLAY_SANDBOX_WANT_STATUS (default successful)
+// is the status it must read, e.g. cancelled after a cancel:
 //
 //	NKOLAY_SANDBOX_CLIENT_REF=gopay_... NKOLAY_SANDBOX_REFERENCE_CODE=IKSIRPF... go test -run PaymentListSandbox ./provider/nkolay/
 func TestIntegration_PaymentListSandbox(t *testing.T) {
 	clientRef, referenceCode := os.Getenv("NKOLAY_SANDBOX_CLIENT_REF"), os.Getenv("NKOLAY_SANDBOX_REFERENCE_CODE")
 	if clientRef == "" || referenceCode == "" {
 		t.Skip("set NKOLAY_SANDBOX_CLIENT_REF and NKOLAY_SANDBOX_REFERENCE_CODE for a completed sandbox sale")
+	}
+	want := provider.PaymentStatus(os.Getenv("NKOLAY_SANDBOX_WANT_STATUS"))
+	if want == "" {
+		want = provider.StatusSuccessful
 	}
 	p := NewProvider().(*NkolayProvider)
 	if err := p.Initialize(map[string]string{"sxList": docSxList, "secretKey": docSecretKey, "environment": "sandbox"}); err != nil {
@@ -587,8 +616,8 @@ func TestIntegration_PaymentListSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetPaymentStatus: %v", err)
 	}
-	if resp.Status != provider.StatusSuccessful || resp.TransactionID != referenceCode {
-		t.Errorf("status %s transactionId %q, want successful/%s", resp.Status, resp.TransactionID, referenceCode)
+	if resp.Status != want || resp.TransactionID != referenceCode {
+		t.Errorf("status %s transactionId %q, want %s/%s", resp.Status, resp.TransactionID, want, referenceCode)
 	}
 }
 

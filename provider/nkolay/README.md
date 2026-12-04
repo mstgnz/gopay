@@ -11,8 +11,8 @@ Nkolay is a Turkish payment gateway provider that offers secure payment processi
 - **Non-3D Payments**: Direct payment processing without 3D Secure
 - **3D Secure Payments**: Enhanced security with 3D authentication
 - **Payment Status Inquiry**: Real-time payment status checking
-- **Refund Operations**: Full and partial refund support
-- **Payment Cancellation**: Cancel authorized payments
+- **Refund Operations**: Refund an amount of a sale on a later day
+- **Payment Cancellation**: Cancel a whole sale on the day it was taken
 - **Webhook Validation**: Secure webhook notification handling
 - **Multi-currency Support**: Support for TRY and other currencies
 
@@ -137,11 +137,12 @@ curl -X GET "http://localhost:9999/v1/payments/nkolay/{paymentID}?environment=pr
 | PaymentList | GoPay `status` |
 | --- | --- |
 | sale `SUCCESS` | `successful` (`cancelled` / `refunded` when a successful CANCEL / REFUND row follows) |
+| the sale's own row turned into `CANCEL` `SUCCESS` (how a cancel is listed) | `cancelled` |
 | sale `ERROR` | `failed` |
 | sale `NEW`, started 45 min ago or less | `pending` |
 | sale `NEW`, started more than 45 min ago | `failed` |
 | no record (`CORE0305`) for a `gopay_...` id whose 3D start Nkolay rejected | `failed`, with the start's `errorCode` and message |
-| any other no record, or Nkolay error | HTTP 500, never a guessed status |
+| any other no record (a failed `CANCEL` row alone included), or Nkolay error | HTTP 500, never a guessed status |
 
 A `gopay_...` id means Nkolay returned no `REFERENCE_CODE` because it refused the 3D start, so no bank
 page was shown and nothing can be charged. The `failed` answer needs both Nkolay's refusal (logged on the
@@ -154,7 +155,7 @@ curl -X POST http://localhost:9999/v1/payments/nkolay/refund \
   -H "Authorization: Bearer your_jwt_token" \
   -H "Content-Type: application/json" \
   -d '{
-    "paymentId": "payment_123",
+    "paymentId": "IKSIRPF0000001",
     "refundAmount": 50.25,
     "reason": "Customer request",
     "currency": "TRY"
@@ -171,6 +172,33 @@ curl -X DELETE http://localhost:9999/v1/payments/nkolay/{paymentID} \
     "reason": "Customer cancellation"
   }'
 ```
+
+### How cancel and refund work
+
+Both call Nkolay's `CancelRefundPayment` with the cancel `sx` (`sxCancel`), per
+paynkolay.com.tr/entegrasyon/09-cancel-refund-payment.php. `paymentId` is the Nkolay `REFERENCE_CODE`.
+
+- Nkolay cancels only on the day of the sale and refunds only on a later day. GoPay does not check the
+  day or the amount; Nkolay answers.
+- Before sending, GoPay reads the sale from PaymentList. It must be a `SALES` row with this
+  `REFERENCE_CODE` and `STATUS` `SUCCESS`. Its `TRX_DATE` gives `trxDate`, and for a cancel its
+  `TRANSACTION_AMOUNT` gives `amount`. A refund sends `refundAmount`, rounded to the kuruş.
+- A `gopay_...` id is refused: GoPay holds no Nkolay reference code for it. Every such id seen so far was
+  a 3D start Nkolay rejected.
+
+| Outcome | GoPay answer |
+| --- | --- |
+| Nkolay `responseCode` 2 | HTTP 200, `success: true`, `status` `cancelled` / `refunded` |
+| another `responseCode` | HTTP 200, `success: false`, `status: failed`, `errorCode` from Nkolay's `ERROR_CODE` (else the code) |
+| answer without a response code, unreadable, HTTP error, no connection | HTTP 500, error `failed to cancel payment` / `failed to refund payment`: the outcome is unknown |
+| no successful sale in PaymentList, sale already cancelled, PaymentList error, `gopay_...` id | HTTP 500, error `cancel not sent` / `refund not sent`: nothing reached Nkolay |
+
+The request (with `sx` redacted) and Nkolay's answer are written to the operation's log row under
+`providerCancelRefundRequest` and `providerCancelRefundResponse`.
+
+Not yet seen on the sandbox: how PaymentList lists a successful refund. If a refund turns the sale's own
+row into `REFUND`, as a cancel turns it into `CANCEL`, then status and a second refund of that payment
+answer HTTP 500, and the second refund is not sent.
 
 ## Response Format
 
@@ -272,8 +300,9 @@ https://your-gopay-domain.com/v1/webhooks/nkolay
 
 ### Request hashes
 
-- Payment, cancel and refund requests carry Nkolay's SHA-1 `hashData`.
+- Payment requests carry Nkolay's SHA-1 `hashData`.
 - PaymentList requests carry `hashDatav2`: Base64(SHA-512(`sx|startDate|endDate|clientRefCode|secretKey`)).
+- Cancel and refund requests carry `hashDatav2`: Base64(SHA-512(`sx|referenceCode|type|amount|trxDate|secretKey`)).
 
 ### 3D callback verification
 
