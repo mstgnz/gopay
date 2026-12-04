@@ -78,12 +78,25 @@ func (h *PaymentHandler) ProcessPayment(w http.ResponseWriter, r *http.Request) 
 	// Process the payment
 	resp, err := h.paymentService.CreatePayment(ctx, environment, providerName, req)
 	if err != nil {
-		response.Error(w, http.StatusInternalServerError, "Payment failed", err)
+		response.ErrorWithCode(w, http.StatusInternalServerError, "Payment failed", paymentStartErrorCode(err), err)
 		return
 	}
 
 	// Return response
 	response.Return(w, http.StatusOK, resp.Success, "Payment processed", resp)
+}
+
+// startErrorGeneric is the errorCode of every other failed start. It says nothing about the
+// outcome: a non-3D start can be charged while its call reports an error.
+const startErrorGeneric = "PAYMENT_ERROR"
+
+// paymentStartErrorCode is the errorCode of a failed payment start. PROVIDER_UNREACHABLE means the
+// failing call never connected; a start makes its charging call last, so no charge was sent.
+func paymentStartErrorCode(err error) string {
+	if errors.Is(err, provider.ErrProviderUnreachable) {
+		return provider.CodeProviderUnreachable
+	}
+	return startErrorGeneric
 }
 
 // GetPaymentStatus handles payment status requests

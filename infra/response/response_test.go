@@ -1,6 +1,7 @@
 package response
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -33,6 +34,32 @@ func TestErrorResponse(t *testing.T) {
 	contentType := w.Header().Get("Content-Type")
 	if contentType != "application/json" {
 		t.Errorf("Expected Content-Type 'application/json', got '%s'", contentType)
+	}
+}
+
+// Error bodies stay byte-equal for every consumer; only ErrorWithCode with a code adds errorCode.
+func TestErrorCodeOnlyWhenGiven(t *testing.T) {
+	cases := []struct {
+		name  string
+		write func(w http.ResponseWriter)
+		want  string
+	}{
+		{"Error", func(w http.ResponseWriter) {
+			Error(w, http.StatusInternalServerError, "Payment failed", errors.New("x"))
+		}, `{"code":500,"success":false,"message":"Payment failed","error":"x"}`},
+		{"ErrorWithCode without a code", func(w http.ResponseWriter) {
+			ErrorWithCode(w, http.StatusInternalServerError, "Payment failed", "", errors.New("x"))
+		}, `{"code":500,"success":false,"message":"Payment failed","error":"x"}`},
+		{"ErrorWithCode", func(w http.ResponseWriter) {
+			ErrorWithCode(w, http.StatusInternalServerError, "Payment failed", "PROVIDER_UNREACHABLE", errors.New("x"))
+		}, `{"code":500,"success":false,"message":"Payment failed","error":"x","errorCode":"PROVIDER_UNREACHABLE"}`},
+	}
+	for _, c := range cases {
+		w := httptest.NewRecorder()
+		c.write(w)
+		if got := w.Body.String(); got != c.want {
+			t.Errorf("%s: body = %s, want %s", c.name, got, c.want)
+		}
 	}
 }
 

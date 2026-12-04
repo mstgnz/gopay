@@ -45,13 +45,20 @@ func NewPaymentService(logger PaymentLogger, store PaymentStore) *PaymentService
 // CreatePayment processes a payment using the specified provider
 func (s *PaymentService) CreatePayment(ctx context.Context, environment, providerName string, request PaymentRequest) (*PaymentResponse, error) {
 
+	// These refusals come before the request row exists, so these log lines are their only record.
 	// check amount is greater than 1000 for installment payments
 	if request.InstallmentCount > 1 && request.Amount < 1000 {
-		return nil, errors.New("amount must be greater than 1000 for installment payments")
+		err := errors.New("amount must be greater than 1000 for installment payments")
+		logger.Warn("Payment start refused", logger.LogContext{
+			TenantID: middle.GetTenantIDFromContext(ctx), Provider: providerName,
+			Fields: map[string]any{"error": err.Error(), "installment_count": request.InstallmentCount},
+		})
+		return nil, err
 	}
 
 	tenantID, err := getTenantIDFromContext(ctx)
 	if err != nil {
+		logger.Error("Payment start without a valid tenant", err, logger.LogContext{Provider: providerName})
 		return nil, err
 	}
 
@@ -59,6 +66,10 @@ func (s *PaymentService) CreatePayment(ctx context.Context, environment, provide
 	request.Environment = environment
 	provider, err := GetProvider(tenantID, providerName, environment)
 	if err != nil {
+		logger.Error("Payment start could not load the provider", err, logger.LogContext{
+			TenantID: strconv.Itoa(tenantID), Provider: providerName,
+			Fields: map[string]any{"environment": environment},
+		})
 		return nil, err
 	}
 

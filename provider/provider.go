@@ -535,10 +535,11 @@ type PaymentProvider interface {
 	// ValidateConfig validates the provided configuration against provider requirements
 	ValidateConfig(config map[string]string) error
 
-	// CreatePayment makes a non-3D payment request
+	// CreatePayment makes a non-3D payment request. Its charging call is its last provider call: the
+	// start route tells the consumer to retry on ErrProviderUnreachable, so it must never follow a charge.
 	CreatePayment(ctx context.Context, request PaymentRequest) (*PaymentResponse, error)
 
-	// Create3DPayment starts a 3D secure payment process
+	// Create3DPayment starts a 3D secure payment process, under the same last-call rule as CreatePayment.
 	Create3DPayment(ctx context.Context, request PaymentRequest) (*PaymentResponse, error)
 
 	// Complete3DPayment completes a 3D secure payment after user authentication

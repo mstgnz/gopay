@@ -227,6 +227,67 @@ func TestPaymentHandler_ProcessPayment(t *testing.T) {
 	}
 }
 
+// A failed start's errorCode tells the consumer whether the request reached the provider at all;
+// the rest of the body stays as consumers read it.
+func TestPaymentHandler_ProcessPaymentErrorCode(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "provider never reached",
+			err: fmt.Errorf("failed to get card token: failed to send card token request: %w: could not connect to host:443, the request was not sent: %w",
+				provider.ErrProviderUnreachable, errors.New("dial tcp: i/o timeout")),
+			want: "PROVIDER_UNREACHABLE",
+		},
+		{
+			name: "provider answered with an error",
+			err:  errors.New("failed to get 3D session: getThreeDSession error: 1 - declined"),
+			want: "PAYMENT_ERROR",
+		},
+		{
+			name: "deadline after the request was sent",
+			err:  fmt.Errorf("failed to send request: HTTP request failed: %w", context.DeadlineExceeded),
+			want: "PAYMENT_ERROR",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockService := &MockPaymentService{
+				CreatePaymentFunc: func(ctx context.Context, environment, providerName string, request provider.PaymentRequest) (*provider.PaymentResponse, error) {
+					return nil, tt.err
+				},
+			}
+			handler := NewPaymentHandler(mockService, validator.New())
+
+			body, _ := json.Marshal(provider.PaymentRequest{Amount: 100, Currency: "TRY"})
+			req := httptest.NewRequest("POST", "/payments/paycell?environment=production", bytes.NewBuffer(body))
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("provider", "paycell")
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+			w := httptest.NewRecorder()
+			handler.ProcessPayment(w, req)
+
+			if w.Code != 500 {
+				t.Fatalf("status = %d, want 500", w.Code)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("body is not JSON: %v", err)
+			}
+			if got["errorCode"] != tt.want {
+				t.Errorf("errorCode = %v, want %s", got["errorCode"], tt.want)
+			}
+			if got["success"] != false || got["message"] != "Payment failed" || got["error"] != tt.err.Error() {
+				t.Errorf("body changed: %s", w.Body.String())
+			}
+		})
+	}
+}
+
 func TestPaymentHandler_GetPaymentStatus(t *testing.T) {
 	tests := []struct {
 		name           string

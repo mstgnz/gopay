@@ -232,28 +232,21 @@
 //
 // # Request Validation
 //
-// All handlers use structured validation for incoming requests:
+// Request structs with validate tags are checked with go-playground/validator. The auth requests
+// carry tags; provider.PaymentRequest carries none, so the payment provider checks its own fields.
 //
-//	type PaymentRequest struct {
-//	    Amount       float64  `json:"amount" validate:"required,gt=0"`
-//	    Currency     string   `json:"currency" validate:"required,len=3"`
-//	    CallbackURL  string   `json:"callbackUrl" validate:"required,url"`
-//	    Customer     Customer `json:"customer" validate:"required"`
-//	    CardInfo     CardInfo `json:"cardInfo" validate:"required"`
-//	    Use3D        bool     `json:"use3D"`
-//	    Description  string   `json:"description"`
+//	type LoginRequest struct {
+//	    Username string `json:"username" validate:"required,min=3,max=50"`
+//	    Password string `json:"password" validate:"required,min=6"`
 //	}
 //
-// Validation errors are returned with detailed messages:
+// Validation errors are returned with the validator's text:
 //
 //	{
+//	  "code": 400,
 //	  "success": false,
 //	  "message": "Validation error",
-//	  "error": {
-//	    "amount": "must be greater than 0",
-//	    "currency": "must be exactly 3 characters",
-//	    "callbackUrl": "must be a valid URL"
-//	  }
+//	  "error": "Key: 'LoginRequest.Password' Error:Field validation for 'Password' failed on the 'min' tag"
 //	}
 //
 // # Error Handling
@@ -271,15 +264,18 @@
 //	  }
 //	}
 //
-//	// Error response
+//	// Error response; "error" is a string
 //	{
+//	  "code": 500,
 //	  "success": false,
 //	  "message": "Payment failed",
-//	  "error": {
-//	    "code": "INSUFFICIENT_FUNDS",
-//	    "message": "Insufficient funds on card"
-//	  }
+//	  "error": "failed to get card token: ...",
+//	  "errorCode": "PROVIDER_UNREACHABLE"
 //	}
+//
+// "errorCode" is sent only by POST /v1/payments/{provider}: PROVIDER_UNREACHABLE when a call could
+// not connect to the provider before the charging call was sent (no charge, a new attempt is safe),
+// otherwise PAYMENT_ERROR, which says nothing about the outcome. Other routes send no errorCode.
 //
 // # Authentication and Authorization
 //
