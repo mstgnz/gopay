@@ -58,7 +58,7 @@ func TestEverySQLByPaymentIDNamesTheTenant(t *testing.T) {
 				}
 				sql, err := strconv.Unquote(lit.Value)
 				// A placeholder marks SQL; a map key or log field named payment_id has none.
-				if err != nil || !strings.Contains(sql, "$") || !(strings.Contains(sql, "payment_id") || strings.Contains(sql, "'paymentId'")) {
+				if err != nil || !strings.Contains(sql, "$") || (!strings.Contains(sql, "payment_id") && !strings.Contains(sql, "'paymentId'")) {
 					return true
 				}
 				walked++
