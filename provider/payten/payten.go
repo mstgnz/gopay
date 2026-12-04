@@ -51,6 +51,7 @@ type PaytenProvider struct {
 	isProduction     bool
 	httpClient       *provider.ProviderHTTPClient
 	logID            int64
+	tenantID         int // scopes the log lookups of cancel and refund; 0 makes them fail
 }
 
 // NewProvider creates a new Payten payment provider
@@ -133,6 +134,7 @@ func (p *PaytenProvider) Initialize(conf map[string]string) error {
 
 	p.gopayBaseURL = config.GetEnv("APP_URL", "http://localhost:9999")
 
+	p.tenantID = provider.TenantIDFromConfig(conf)
 	p.isProduction = conf["environment"] == "production"
 	p.baseURL = apiSandboxURL
 	if p.isProduction {
@@ -251,7 +253,7 @@ func (p *PaytenProvider) CancelPayment(ctx context.Context, request provider.Can
 	}
 
 	// Get original transaction details from log
-	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID("payten", request.PaymentID, "MERCHANTPAYMENTID")
+	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "payten", request.PaymentID, "MERCHANTPAYMENTID")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
 	}
@@ -279,7 +281,7 @@ func (p *PaytenProvider) RefundPayment(ctx context.Context, request provider.Ref
 	}
 
 	// Get original transaction details from log
-	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID("payten", request.PaymentID, "MERCHANTPAYMENTID")
+	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "payten", request.PaymentID, "MERCHANTPAYMENTID")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
 	}

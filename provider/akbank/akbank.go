@@ -45,6 +45,7 @@ type AkbankProvider struct {
 	isProduction   bool
 	httpClient     *provider.ProviderHTTPClient
 	logID          int64
+	tenantID       int // scopes the log lookups of cancel and refund; 0 makes them fail
 }
 
 // NewProvider creates a new Akbank payment provider
@@ -117,6 +118,7 @@ func (p *AkbankProvider) Initialize(conf map[string]string) error {
 
 	p.gopayBaseURL = config.GetEnv("APP_URL", "http://localhost:9999")
 
+	p.tenantID = provider.TenantIDFromConfig(conf)
 	p.isProduction = conf["environment"] == "production"
 	if p.isProduction {
 		p.baseURL = apiProductionPaymentAPIURL
@@ -180,7 +182,7 @@ func (p *AkbankProvider) CancelPayment(ctx context.Context, request provider.Can
 	}
 
 	// Get original order ID from log
-	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID("akbank", request.PaymentID, "orderId")
+	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "akbank", request.PaymentID, "orderId")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
 	}
@@ -205,7 +207,7 @@ func (p *AkbankProvider) RefundPayment(ctx context.Context, request provider.Ref
 	}
 
 	// Get original order ID from log
-	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID("akbank", request.PaymentID, "orderId")
+	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "akbank", request.PaymentID, "orderId")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
 	}

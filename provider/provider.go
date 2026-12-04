@@ -431,8 +431,11 @@ const (
 	CallbackClosed
 )
 
-// CallbackStateOf reads the phase of the payment's callback on the database clock.
-func CallbackStateOf(ctx context.Context, providerName, paymentID string) (CallbackPhase, error) {
+// CallbackStateOf reads the phase of the tenant's callback for the payment on the database clock.
+func CallbackStateOf(ctx context.Context, tenantID int, providerName, paymentID string) (CallbackPhase, error) {
+	if tenantID <= 0 {
+		return CallbackOpen, ErrNoTenant
+	}
 	db := config.App().DB
 	if db == nil {
 		return CallbackOpen, errors.New("database connection not available")
@@ -442,9 +445,9 @@ func CallbackStateOf(ctx context.Context, providerName, paymentID string) (Callb
 	query := `
 		SELECT COALESCE(bool_or(used IS TRUE), false), COALESCE(bool_or(expires_at > now()), false)
 		FROM callbacks
-		WHERE provider = $1 AND payment_id = $2
+		WHERE tenant_id = $3 AND provider = $1 AND payment_id = $2
 	`
-	if err := db.QueryRowContext(ctx, query, providerName, paymentID).Scan(&accepted, &open); err != nil {
+	if err := db.QueryRowContext(ctx, query, providerName, paymentID, tenantID).Scan(&accepted, &open); err != nil {
 		return CallbackOpen, fmt.Errorf("failed to look up callback state: %w", err)
 	}
 

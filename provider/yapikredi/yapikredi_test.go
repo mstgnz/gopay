@@ -99,6 +99,16 @@ type harness struct {
 	phaseEr error
 }
 
+// harnessTenant is the provider's tenant; every lookup must be asked for it.
+const harnessTenant = 7
+
+func checkLookupTenant(t *testing.T, lookup string, tenantID int) {
+	t.Helper()
+	if tenantID != harnessTenant {
+		t.Errorf("%s looked up for tenant %d, want the provider's tenant %d", lookup, tenantID, harnessTenant)
+	}
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{bank: &fakeBank{}, startEr: provider.ErrLogValueNotFound, doneErr: provider.ErrLogValueNotFound}
@@ -113,14 +123,22 @@ func newHarness(t *testing.T) *harness {
 		xmlURL:       srv.URL,
 		threeDURL:    test3DURL,
 		gopayBaseURL: "https://gopay.example",
+		tenantID:     harnessTenant,
 		httpClient:   provider.NewProviderHTTPClient(&provider.HTTPClientConfig{BaseURL: srv.URL, Timeout: 5 * time.Second}),
 		storeCallback: func(ctx context.Context, base string, state provider.CallbackState) (string, error) {
 			h.states = append(h.states, state)
 			return testCallback, nil
 		},
-		callbackPhase: func(ctx context.Context, id string) (provider.CallbackPhase, error) { return h.phase, h.phaseEr },
-		startOutcome:  func(ctx context.Context, id string) (provider.LoggedOutcome, error) { return h.start, h.startEr },
-		completeOutcome: func(ctx context.Context, id string) (provider.LoggedOutcome, error) {
+		callbackPhase: func(ctx context.Context, tenantID int, id string) (provider.CallbackPhase, error) {
+			checkLookupTenant(t, "callback phase", tenantID)
+			return h.phase, h.phaseEr
+		},
+		startOutcome: func(ctx context.Context, tenantID int, id string) (provider.LoggedOutcome, error) {
+			checkLookupTenant(t, "3D start outcome", tenantID)
+			return h.start, h.startEr
+		},
+		completeOutcome: func(ctx context.Context, tenantID int, id string) (provider.LoggedOutcome, error) {
+			checkLookupTenant(t, "3D callback outcome", tenantID)
 			return h.done, h.doneErr
 		},
 		recordLog: func(name, key string, data map[string]any, logID int64) error {
@@ -213,6 +231,16 @@ func TestInitialize(t *testing.T) {
 	}
 	if p.xmlURL != productionXMLURL || p.threeDURL != productionThreeDURL || !p.isProduction {
 		t.Errorf("production setup wrong: %+v", p)
+	}
+
+	for tenant, want := range map[string]int{"5": 5, "": 0, "x": 0, "-1": 0} {
+		conf[provider.TenantIDConfigKey] = tenant
+		if err := p.Initialize(conf); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if p.tenantID != want {
+			t.Errorf("tenant %q: tenantID = %d, want %d", tenant, p.tenantID, want)
+		}
 	}
 
 	delete(conf, "encKey")

@@ -21,6 +21,9 @@ func requireTestDB(t *testing.T) {
 	}
 }
 
+// testTenant is the tenant the insert helpers write rows under; ci-seed.sql also holds tenant 2.
+const testTenant = 1
+
 func insertPaycellLogRow(t *testing.T, paymentID, requestJSON string) {
 	t.Helper()
 	insertPaycellLogRowAt(t, "/test", paymentID, requestJSON)
@@ -56,7 +59,7 @@ func TestGetPaymentRequestObjectFromLog(t *testing.T) {
 	// text parses as JSON.
 	insertPaycellLogRowAt(t, Complete3DEndpoint, "", fmt.Sprintf(`{"paymentId":%q,"result":"{\"code\":\"1\"}"}`, paymentID))
 
-	got, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "result")
+	got, err := GetPaymentRequestObjectFromLog(testTenant, "paycell", paymentID, "result")
 	if err != nil {
 		t.Fatalf("GetPaymentRequestObjectFromLog: %v", err)
 	}
@@ -65,10 +68,10 @@ func TestGetPaymentRequestObjectFromLog(t *testing.T) {
 		t.Errorf("got %s, want the newer result object", got)
 	}
 
-	if _, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "missing"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetPaymentRequestObjectFromLog(testTenant, "paycell", paymentID, "missing"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("missing key: err = %v, want ErrLogValueNotFound", err)
 	}
-	if _, err := GetPaymentRequestObjectFromLog("paycell", paymentID+"-none", "result"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetPaymentRequestObjectFromLog(testTenant, "paycell", paymentID+"-none", "result"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("unknown payment: err = %v, want ErrLogValueNotFound", err)
 	}
 }
@@ -86,7 +89,7 @@ func TestGetThreeDCallbackRequest(t *testing.T) {
 	insertPaycellLogRowAt(t, "/payment/status", session, body(session, "status"))
 	insertPaycellLogRowAt(t, Complete3DEndpoint, "", body(session+"-other", "other"))
 
-	got, err := GetThreeDCallbackRequest("paycell", session)
+	got, err := GetThreeDCallbackRequest(testTenant, "paycell", session)
 	if err != nil {
 		t.Fatalf("GetThreeDCallbackRequest: %v", err)
 	}
@@ -94,7 +97,7 @@ func TestGetThreeDCallbackRequest(t *testing.T) {
 		t.Errorf("got %s, want the newest callback row of this session", got)
 	}
 
-	if _, err := GetThreeDCallbackRequest("paycell", session+"-none"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetThreeDCallbackRequest(testTenant, "paycell", session+"-none"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("no callback: err = %v, want ErrLogValueNotFound", err)
 	}
 }
@@ -126,7 +129,7 @@ func TestGetThreeDStartOutcome(t *testing.T) {
 	// Status queries log under the same payment_id and must not be read as the start.
 	insertNkolayLogRow(t, "/payment/status", paymentID, "", "STATUS_ERROR", `{"message":"status"}`)
 
-	got, err := GetThreeDStartOutcome(ctx, "nkolay", paymentID)
+	got, err := GetThreeDStartOutcome(ctx, testTenant, "nkolay", paymentID)
 	if err != nil {
 		t.Fatalf("GetThreeDStartOutcome: %v", err)
 	}
@@ -137,11 +140,11 @@ func TestGetThreeDStartOutcome(t *testing.T) {
 
 	noMessage := paymentID + "-nomsg"
 	insertNkolayLogRow(t, Start3DEndpoint, noMessage, "failed", "", `{}`)
-	if got, err := GetThreeDStartOutcome(ctx, "nkolay", noMessage); err != nil || got != (LoggedOutcome{Status: "failed"}) {
+	if got, err := GetThreeDStartOutcome(ctx, testTenant, "nkolay", noMessage); err != nil || got != (LoggedOutcome{Status: "failed"}) {
 		t.Errorf("row without message: got %+v, %v", got, err)
 	}
 
-	if _, err := GetThreeDStartOutcome(ctx, "nkolay", paymentID+"-none"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetThreeDStartOutcome(ctx, testTenant, "nkolay", paymentID+"-none"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("unknown payment: err = %v, want ErrLogValueNotFound", err)
 	}
 }
@@ -170,12 +173,12 @@ func TestGetThreeDCompleteOutcome(t *testing.T) {
 	}
 
 	insert(Start3DEndpoint, "pending", "", `{"message":"start"}`)
-	if _, err := GetThreeDCompleteOutcome(ctx, "yapikredi", paymentID); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetThreeDCompleteOutcome(ctx, testTenant, "yapikredi", paymentID); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("start row read as the callback: err = %v", err)
 	}
 
 	insert(Complete3DEndpoint, "failed", "3D_AUTH_FAILED", `{"message":"Not authenticated"}`)
-	got, err := GetThreeDCompleteOutcome(ctx, "yapikredi", paymentID)
+	got, err := GetThreeDCompleteOutcome(ctx, testTenant, "yapikredi", paymentID)
 	if err != nil {
 		t.Fatalf("GetThreeDCompleteOutcome: %v", err)
 	}
@@ -184,7 +187,7 @@ func TestGetThreeDCompleteOutcome(t *testing.T) {
 	}
 
 	// The start reader still sees only its own row.
-	if start, err := GetThreeDStartOutcome(ctx, "yapikredi", paymentID); err != nil || start.Message != "start" {
+	if start, err := GetThreeDStartOutcome(ctx, testTenant, "yapikredi", paymentID); err != nil || start.Message != "start" {
 		t.Errorf("start outcome = %+v, %v", start, err)
 	}
 }
@@ -194,12 +197,12 @@ func TestGetProviderNestedRequestValueFromLog_NotFoundSentinel(t *testing.T) {
 	paymentID := fmt.Sprintf("lognested-%d", time.Now().UnixNano())
 	insertPaycellLogRow(t, paymentID, `{"getThreeDSessionRequest":{"merchantCode":"9998"}}`)
 
-	got, err := GetProviderNestedRequestValueFromLog("paycell", paymentID, "getThreeDSessionRequest", "merchantCode")
+	got, err := GetProviderNestedRequestValueFromLog(testTenant, "paycell", paymentID, "getThreeDSessionRequest", "merchantCode")
 	if err != nil || got != "9998" {
 		t.Fatalf("got %q, %v; want 9998", got, err)
 	}
 
-	_, err = GetProviderNestedRequestValueFromLog("paycell", paymentID, "providerProvisionRequest", "referenceNumber")
+	_, err = GetProviderNestedRequestValueFromLog(testTenant, "paycell", paymentID, "providerProvisionRequest", "referenceNumber")
 	if !errors.Is(err, ErrLogValueNotFound) {
 		t.Fatalf("err = %v, want ErrLogValueNotFound", err)
 	}
@@ -219,11 +222,11 @@ func TestRecursiveLookupSkipsCallbackRows(t *testing.T) {
 		`{"paymentId":%q,"cardToken":"forged-top","callbackForm":{"msisdn":"forged-form","savedCardId":"forged-card"}}`, paymentID))
 
 	for key, want := range map[string]string{"cardToken": "start-token", "msisdn": "5550000000"} {
-		if got, err := GetProviderRequestFromLogWithPaymentID("paycell", paymentID, key); err != nil || got != want {
+		if got, err := GetProviderRequestFromLogWithPaymentID(testTenant, "paycell", paymentID, key); err != nil || got != want {
 			t.Errorf("%s = %q, %v; want %q from the start row", key, got, err, want)
 		}
 	}
-	if got, err := GetProviderRequestFromLogWithPaymentID("paycell", paymentID, "savedCardId"); err == nil {
+	if got, err := GetProviderRequestFromLogWithPaymentID(testTenant, "paycell", paymentID, "savedCardId"); err == nil {
 		t.Errorf("savedCardId = %q, found only on the callback row; want not found", got)
 	}
 }
@@ -240,20 +243,129 @@ func TestPaymentLookupsReadTheBlankedCallbackRow(t *testing.T) {
 	insertPaycellLogRowAt(t, "/payment/status", "", fmt.Sprintf(
 		`{"paymentId":%q,"providerProvisionRequest":{"referenceNumber":"R-WRONG"}}`, paymentID))
 
-	if _, err := GetProviderNestedRequestValueFromLog("paycell", paymentID, "providerProvisionRequest", "referenceNumber"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetProviderNestedRequestValueFromLog(testTenant, "paycell", paymentID, "providerProvisionRequest", "referenceNumber"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Fatalf("payment_id lookup err = %v; the fixture no longer models a blanked callback", err)
 	}
-	if got, err := GetPaymentNestedRequestValueFromLog("paycell", paymentID, "providerProvisionRequest", "referenceNumber"); err != nil || got != "R-1" {
+	if got, err := GetPaymentNestedRequestValueFromLog(testTenant, "paycell", paymentID, "providerProvisionRequest", "referenceNumber"); err != nil || got != "R-1" {
 		t.Errorf("provision reference = %q, %v; want R-1 from the callback row", got, err)
 	}
-	if got, err := GetPaymentRequestObjectFromLog("paycell", paymentID, "getThreeDSessionResultResponse"); err != nil || !strings.Contains(got, `"mdStatus"`) {
+	if got, err := GetPaymentRequestObjectFromLog(testTenant, "paycell", paymentID, "getThreeDSessionResultResponse"); err != nil || !strings.Contains(got, `"mdStatus"`) {
 		t.Errorf("3D result = %q, %v; want the callback row's object", got, err)
 	}
-	if got, err := GetPaymentNestedRequestValueFromLog("paycell", paymentID, "getThreeDSessionRequest", "merchantCode"); err != nil || got != "9998" {
+	if got, err := GetPaymentNestedRequestValueFromLog(testTenant, "paycell", paymentID, "getThreeDSessionRequest", "merchantCode"); err != nil || got != "9998" {
 		t.Errorf("start row value = %q, %v; want 9998 through payment_id", got, err)
 	}
-	if _, err := GetPaymentNestedRequestValueFromLog("paycell", paymentID+"-other", "providerProvisionRequest", "referenceNumber"); !errors.Is(err, ErrLogValueNotFound) {
+	if _, err := GetPaymentNestedRequestValueFromLog(testTenant, "paycell", paymentID+"-other", "providerProvisionRequest", "referenceNumber"); !errors.Is(err, ErrLogValueNotFound) {
 		t.Errorf("another payment's lookup err = %v, want ErrLogValueNotFound", err)
+	}
+}
+
+// Every lookup by payment id reads only the asking tenant's rows, callback rows found by
+// request->>'paymentId' included; asked without a tenant it reads nothing.
+func TestLogLookupsReadOnlyTheirTenant(t *testing.T) {
+	requireTestDB(t)
+	ctx := context.Background()
+	const otherTenant = 2
+	paymentID := fmt.Sprintf("tenant-scope-%d", time.Now().UnixNano())
+	insertPaycellLogRowAt(t, Start3DEndpoint, paymentID, `{"cardToken":"t1","getThreeDSessionRequest":{"merchantCode":"9998"},"result":{"code":"0"}}`)
+	insertPaycellLogRowAt(t, Complete3DEndpoint, paymentID, fmt.Sprintf(`{"paymentId":%q}`, paymentID))
+	// Reached only through the request->>'paymentId' branch.
+	insertPaycellLogRowAt(t, Complete3DEndpoint, "", fmt.Sprintf(`{"paymentId":%q,"providerProvisionRequest":{"referenceNumber":"R-1"}}`, paymentID))
+
+	lookups := map[string]func(tenantID int) error{
+		"recursive value": func(id int) error {
+			_, err := GetProviderRequestFromLogWithPaymentID(id, "paycell", paymentID, "cardToken")
+			return err
+		},
+		"object": func(id int) error {
+			_, err := GetPaymentRequestObjectFromLog(id, "paycell", paymentID, "result")
+			return err
+		},
+		"nested": func(id int) error {
+			_, err := GetProviderNestedRequestValueFromLog(id, "paycell", paymentID, "getThreeDSessionRequest", "merchantCode")
+			return err
+		},
+		"nested from the blanked callback row": func(id int) error {
+			_, err := GetPaymentNestedRequestValueFromLog(id, "paycell", paymentID, "providerProvisionRequest", "referenceNumber")
+			return err
+		},
+		"callback request": func(id int) error {
+			_, err := GetThreeDCallbackRequest(id, "paycell", paymentID)
+			return err
+		},
+		"3D start outcome": func(id int) error {
+			_, err := GetThreeDStartOutcome(ctx, id, "paycell", paymentID)
+			return err
+		},
+		"3D callback outcome": func(id int) error {
+			_, err := GetThreeDCompleteOutcome(ctx, id, "paycell", paymentID)
+			return err
+		},
+	}
+	for name, lookup := range lookups {
+		if err := lookup(testTenant); err != nil {
+			t.Errorf("%s, own tenant: %v", name, err)
+		}
+		if err := lookup(otherTenant); err == nil || errors.Is(err, ErrNoTenant) || !strings.Contains(err.Error(), "not found") {
+			t.Errorf("%s, another tenant: err = %v, want not found", name, err)
+		}
+		if err := lookup(0); !errors.Is(err, ErrNoTenant) {
+			t.Errorf("%s, no tenant: err = %v, want ErrNoTenant", name, err)
+		}
+	}
+}
+
+// configProbe keeps the config Initialize receives.
+type configProbe struct {
+	stubProvider
+	conf map[string]string
+}
+
+func (p *configProbe) Initialize(conf map[string]string) error { p.conf = conf; return nil }
+
+// loadProviderFromDB hands the provider the tenant it was loaded for, even when that tenant's stored
+// config holds a row under the same key.
+func TestLoadProviderFromDB_SetsTheLoadedTenant(t *testing.T) {
+	requireTestDB(t)
+	const name = "tenantprobe"
+	Register(name, func() PaymentProvider { return &configProbe{} })
+	t.Cleanup(func() {
+		DefaultRegistry.mu.Lock()
+		delete(DefaultRegistry.providers, name)
+		DefaultRegistry.mu.Unlock()
+	})
+
+	db := config.App().DB
+	var providerID int
+	if err := db.QueryRow(`INSERT INTO providers (name, active) VALUES ($1, true) RETURNING id`, name).Scan(&providerID); err != nil {
+		t.Fatalf("insert provider: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec(`DELETE FROM tenant_configs WHERE provider_id = $1`, providerID); err != nil {
+			t.Errorf("delete tenant configs: %v", err)
+		}
+		if _, err := db.Exec(`DELETE FROM providers WHERE id = $1`, providerID); err != nil {
+			t.Errorf("delete provider: %v", err)
+		}
+	})
+	for key, value := range map[string]string{"apiKey": "k", TenantIDConfigKey: "2"} {
+		_, err := db.Exec(`INSERT INTO tenant_configs (tenant_id, provider_id, environment, key, value) VALUES ($1, $2, 'sandbox', $3, $4)`,
+			testTenant, providerID, key, value)
+		if err != nil {
+			t.Fatalf("insert tenant config %s: %v", key, err)
+		}
+	}
+
+	p, err := loadProviderFromDB(testTenant, name, "sandbox")
+	if err != nil {
+		t.Fatalf("loadProviderFromDB: %v", err)
+	}
+	conf := p.(*configProbe).conf
+	if got := TenantIDFromConfig(conf); got != testTenant {
+		t.Errorf("tenant in config = %d (%q), want %d: the stored row must not replace it", got, conf[TenantIDConfigKey], testTenant)
+	}
+	if conf["apiKey"] != "k" || conf["environment"] != "sandbox" {
+		t.Errorf("config = %v, want the stored apiKey and the environment", conf)
 	}
 }
 

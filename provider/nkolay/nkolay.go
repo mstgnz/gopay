@@ -110,10 +110,11 @@ type NkolayProvider struct {
 	isProduction bool
 	httpClient   *provider.ProviderHTTPClient
 	logID        int64
+	tenantID     int // scopes every log lookup; 0 makes them fail
 
-	// clientRefLookup maps a Nkolay REFERENCE_CODE to the clientRefCode GoPay sent with it.
-	clientRefLookup func(referenceCode string) (string, error)
-	// threeDStartLookup reads what GoPay answered to the 3D start of a payment id.
+	// clientRefLookup and threeDStartLookup are nil in production, where clientRefOf and threeDStartOf
+	// read the tenant's log rows; tests set them, because those reads need a database.
+	clientRefLookup   func(referenceCode string) (string, error)
 	threeDStartLookup func(ctx context.Context, paymentID string) (provider.LoggedOutcome, error)
 
 	// logWriter is nil in production, where logRequest writes through config.App(); tests set it,
@@ -123,17 +124,24 @@ type NkolayProvider struct {
 
 // NewProvider creates a new Nkolay payment provider
 func NewProvider() provider.PaymentProvider {
-	return &NkolayProvider{clientRefLookup: lookupClientRefCode, threeDStartLookup: lookupThreeDStart}
+	return &NkolayProvider{}
 }
 
-func lookupThreeDStart(ctx context.Context, paymentID string) (provider.LoggedOutcome, error) {
-	return provider.GetThreeDStartOutcome(ctx, "nkolay", paymentID)
+// threeDStartOf reads what GoPay answered to the 3D start of a payment id.
+func (p *NkolayProvider) threeDStartOf(ctx context.Context, paymentID string) (provider.LoggedOutcome, error) {
+	if p.threeDStartLookup != nil {
+		return p.threeDStartLookup(ctx, paymentID)
+	}
+	return provider.GetThreeDStartOutcome(ctx, p.tenantID, "nkolay", paymentID)
 }
 
-// lookupClientRefCode reads the clientRefCode from the /payment/3d log row whose payment_id is the
+// clientRefOf reads the clientRefCode from the /payment/3d log row whose payment_id is the
 // REFERENCE_CODE. Consumers only ever see the REFERENCE_CODE, but PaymentList filters by clientRefCode.
-func lookupClientRefCode(referenceCode string) (string, error) {
-	return provider.GetProviderNestedRequestValueFromLog("nkolay", referenceCode, "providerRequest", "clientRefCode")
+func (p *NkolayProvider) clientRefOf(referenceCode string) (string, error) {
+	if p.clientRefLookup != nil {
+		return p.clientRefLookup(referenceCode)
+	}
+	return provider.GetProviderNestedRequestValueFromLog(p.tenantID, "nkolay", referenceCode, "providerRequest", "clientRefCode")
 }
 
 // Clone returns a per-request copy. See provider.PaymentProvider.Clone.
@@ -226,6 +234,7 @@ func (p *NkolayProvider) Initialize(conf map[string]string) error {
 	}
 
 	p.gopayBaseURL = config.GetEnv("APP_URL", "http://localhost:9999")
+	p.tenantID = provider.TenantIDFromConfig(conf)
 
 	p.isProduction = conf["environment"] == "production"
 	if p.isProduction {
@@ -470,7 +479,7 @@ func (p *NkolayProvider) rejectedStartStatus(ctx context.Context, paymentID stri
 		return nil, false, nil
 	}
 
-	start, err := p.threeDStartLookup(ctx, paymentID)
+	start, err := p.threeDStartOf(ctx, paymentID)
 	if errors.Is(err, provider.ErrLogValueNotFound) {
 		return nil, false, nil
 	}
@@ -522,7 +531,7 @@ func (p *NkolayProvider) paymentStatusFromList(ctx context.Context, paymentID st
 	clientRefCode, referenceCode := paymentID, ""
 	if !strings.HasPrefix(paymentID, clientRefPrefix) {
 		referenceCode = paymentID
-		ref, err := p.clientRefLookup(paymentID)
+		ref, err := p.clientRefOf(paymentID)
 		if err != nil {
 			return "", nil, fmt.Errorf("no clientRefCode recorded for %s: %w", paymentID, err)
 		}

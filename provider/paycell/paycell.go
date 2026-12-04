@@ -132,6 +132,7 @@ type PaycellProvider struct {
 	paymentManagementURL    string // For 3D secure operations
 	gopayBaseURL            string // GoPay's own base URL for callbacks
 	isProduction            bool
+	tenantID                int // scopes every log lookup; 0 makes them fail
 	logID                   int64
 	phoneNumber             string
 	clientIP                string
@@ -168,35 +169,36 @@ type paymentLogReader interface {
 	callbackPhase(ctx context.Context, paymentID string) (provider.CallbackPhase, error)
 }
 
-type dbLogReader struct{}
+// dbLogReader reads the rows of one tenant only.
+type dbLogReader struct{ tenantID int }
 
-func (dbLogReader) value(paymentID, key string) (string, error) {
-	return provider.GetProviderRequestFromLogWithPaymentID("paycell", paymentID, key)
+func (r dbLogReader) value(paymentID, key string) (string, error) {
+	return provider.GetProviderRequestFromLogWithPaymentID(r.tenantID, "paycell", paymentID, key)
 }
 
 // nested and object also read the 3D callback row: a provision sent from a failed callback is logged
 // only there.
-func (dbLogReader) nested(paymentID, parentKey, childKey string) (string, error) {
-	return provider.GetPaymentNestedRequestValueFromLog("paycell", paymentID, parentKey, childKey)
+func (r dbLogReader) nested(paymentID, parentKey, childKey string) (string, error) {
+	return provider.GetPaymentNestedRequestValueFromLog(r.tenantID, "paycell", paymentID, parentKey, childKey)
 }
 
-func (dbLogReader) object(paymentID, key string) (string, error) {
-	return provider.GetPaymentRequestObjectFromLog("paycell", paymentID, key)
+func (r dbLogReader) object(paymentID, key string) (string, error) {
+	return provider.GetPaymentRequestObjectFromLog(r.tenantID, "paycell", paymentID, key)
 }
 
-func (dbLogReader) callbackRequest(paymentID string) (string, error) {
-	return provider.GetThreeDCallbackRequest("paycell", paymentID)
+func (r dbLogReader) callbackRequest(paymentID string) (string, error) {
+	return provider.GetThreeDCallbackRequest(r.tenantID, "paycell", paymentID)
 }
 
-func (dbLogReader) callbackPhase(ctx context.Context, paymentID string) (provider.CallbackPhase, error) {
-	return provider.CallbackStateOf(ctx, "paycell", paymentID)
+func (r dbLogReader) callbackPhase(ctx context.Context, paymentID string) (provider.CallbackPhase, error) {
+	return provider.CallbackStateOf(ctx, r.tenantID, "paycell", paymentID)
 }
 
 func (p *PaycellProvider) logs() paymentLogReader {
 	if p.logReader != nil {
 		return p.logReader
 	}
-	return dbLogReader{}
+	return dbLogReader{tenantID: p.tenantID}
 }
 
 // logRequest appends one provider request or response to the payment's log row.
@@ -303,6 +305,7 @@ func (p *PaycellProvider) Initialize(conf map[string]string) error {
 	p.eulaID = conf["eulaId"] // optional, only needed for card registration
 	p.compensationEnabled = conf["compensationEnabled"] == "true"
 	p.timing = defaultCompensationTiming()
+	p.tenantID = provider.TenantIDFromConfig(conf)
 
 	if p.username == "" || p.password == "" || p.merchantID == "" || p.secureCode == "" {
 		return errors.New("paycell: username, password, merchantId and secureCode are required")

@@ -76,12 +76,13 @@ type YapiKrediProvider struct {
 	isProduction bool
 	httpClient   *provider.ProviderHTTPClient
 	logID        int64
+	tenantID     int // scopes every lookup by payment id; 0 makes them fail
 
-	// Seams over the database, replaced in tests.
+	// Seams over the database, replaced in tests. The lookups read the rows of tenantID only.
 	storeCallback   func(ctx context.Context, gopayBaseURL string, state provider.CallbackState) (string, error)
-	callbackPhase   func(ctx context.Context, paymentID string) (provider.CallbackPhase, error)
-	startOutcome    func(ctx context.Context, paymentID string) (provider.LoggedOutcome, error)
-	completeOutcome func(ctx context.Context, paymentID string) (provider.LoggedOutcome, error)
+	callbackPhase   func(ctx context.Context, tenantID int, paymentID string) (provider.CallbackPhase, error)
+	startOutcome    func(ctx context.Context, tenantID int, paymentID string) (provider.LoggedOutcome, error)
+	completeOutcome func(ctx context.Context, tenantID int, paymentID string) (provider.LoggedOutcome, error)
 	recordLog       func(providerName, key string, data map[string]any, logID int64) error
 	now             func() time.Time
 }
@@ -92,14 +93,14 @@ func NewProvider() provider.PaymentProvider {
 		storeCallback: func(ctx context.Context, gopayBaseURL string, state provider.CallbackState) (string, error) {
 			return provider.CreateShortCallbackURL(ctx, gopayBaseURL, providerName, state)
 		},
-		callbackPhase: func(ctx context.Context, paymentID string) (provider.CallbackPhase, error) {
-			return provider.CallbackStateOf(ctx, providerName, paymentID)
+		callbackPhase: func(ctx context.Context, tenantID int, paymentID string) (provider.CallbackPhase, error) {
+			return provider.CallbackStateOf(ctx, tenantID, providerName, paymentID)
 		},
-		startOutcome: func(ctx context.Context, paymentID string) (provider.LoggedOutcome, error) {
-			return provider.GetThreeDStartOutcome(ctx, providerName, paymentID)
+		startOutcome: func(ctx context.Context, tenantID int, paymentID string) (provider.LoggedOutcome, error) {
+			return provider.GetThreeDStartOutcome(ctx, tenantID, providerName, paymentID)
 		},
-		completeOutcome: func(ctx context.Context, paymentID string) (provider.LoggedOutcome, error) {
-			return provider.GetThreeDCompleteOutcome(ctx, providerName, paymentID)
+		completeOutcome: func(ctx context.Context, tenantID int, paymentID string) (provider.LoggedOutcome, error) {
+			return provider.GetThreeDCompleteOutcome(ctx, tenantID, providerName, paymentID)
 		},
 		recordLog: provider.AddProviderRequestToClientRequest,
 		now:       time.Now,
@@ -137,6 +138,8 @@ func (p *YapiKrediProvider) Initialize(conf map[string]string) error {
 	if p.merchantID == "" || p.terminalID == "" || p.posnetID == "" || p.encKey == "" {
 		return errors.New("yapikredi: merchantId, terminalId, posnetId and encKey are required")
 	}
+
+	p.tenantID = provider.TenantIDFromConfig(conf)
 
 	p.isProduction = conf["environment"] == "production"
 	if p.isProduction {
@@ -259,7 +262,7 @@ func (p *YapiKrediProvider) GetPaymentStatus(ctx context.Context, request provid
 
 // statusWithoutRecord answers a 3D payment the bank has no record of, from GoPay's callback phase.
 func (p *YapiKrediProvider) statusWithoutRecord(ctx context.Context, paymentID string, out *provider.PaymentResponse) (*provider.PaymentResponse, error) {
-	phase, err := p.callbackPhase(ctx, paymentID)
+	phase, err := p.callbackPhase(ctx, p.tenantID, paymentID)
 	if err != nil {
 		return nil, fmt.Errorf("yapikredi: callback phase of %s: %w", paymentID, err)
 	}
@@ -271,7 +274,7 @@ func (p *YapiKrediProvider) statusWithoutRecord(ctx context.Context, paymentID s
 
 	case provider.CallbackAccepted:
 		// The callback ran; only a logged failure is a verdict, anything else stays unknown.
-		outcome, err := p.completeOutcome(ctx, paymentID)
+		outcome, err := p.completeOutcome(ctx, p.tenantID, paymentID)
 		if err != nil && !errors.Is(err, provider.ErrLogValueNotFound) {
 			return nil, fmt.Errorf("yapikredi: 3D callback outcome of %s: %w", paymentID, err)
 		}
@@ -284,7 +287,7 @@ func (p *YapiKrediProvider) statusWithoutRecord(ctx context.Context, paymentID s
 
 	default: // provider.CallbackClosed
 		// The callbacks rows are purged after retention, so a logged callback still outranks "closed".
-		done, err := p.completeOutcome(ctx, paymentID)
+		done, err := p.completeOutcome(ctx, p.tenantID, paymentID)
 		switch {
 		case err == nil && done.Status == string(provider.StatusFailed):
 			out.Status, out.ErrorCode = provider.StatusFailed, done.ErrorCode
@@ -297,7 +300,7 @@ func (p *YapiKrediProvider) statusWithoutRecord(ctx context.Context, paymentID s
 		}
 
 		out.Status = provider.StatusFailed
-		outcome, err := p.startOutcome(ctx, paymentID)
+		outcome, err := p.startOutcome(ctx, p.tenantID, paymentID)
 		switch {
 		case err == nil && outcome.Status == string(provider.StatusFailed):
 			out.ErrorCode, out.Message = outcome.ErrorCode, failureText(outcome.Message, "3D payment start was rejected")

@@ -22,8 +22,9 @@ func TestNewProvider(t *testing.T) {
 		t.Fatal("NewProvider() should return *NkolayProvider")
 	}
 
-	if nkolayProvider.clientRefLookup == nil {
-		t.Error("clientRefLookup should be wired")
+	// Production reads the tenant's log rows through clientRefOf and threeDStartOf; a set seam would bypass them.
+	if nkolayProvider.clientRefLookup != nil || nkolayProvider.threeDStartLookup != nil {
+		t.Error("NewProvider must leave the lookup seams nil")
 	}
 }
 

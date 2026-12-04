@@ -52,6 +52,7 @@ type ZiraatProvider struct {
 	httpClient              *provider.ProviderHTTPClient
 	paymentManagementClient *provider.ProviderHTTPClient
 	logID                   int64
+	tenantID                int // scopes the log lookups of cancel and refund; 0 makes them fail
 }
 
 // NewProvider creates a new Ziraat payment provider
@@ -124,6 +125,7 @@ func (p *ZiraatProvider) Initialize(conf map[string]string) error {
 
 	p.gopayBaseURL = config.GetEnv("APP_URL", "http://localhost:9999")
 
+	p.tenantID = provider.TenantIDFromConfig(conf)
 	p.isProduction = conf["environment"] == "production"
 	p.baseURL = apiSandboxURL
 	if p.isProduction {
@@ -279,7 +281,7 @@ func (p *ZiraatProvider) CancelPayment(ctx context.Context, request provider.Can
 	}
 
 	// Get original order ID from log
-	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID("ziraat", request.PaymentID, "orderId")
+	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "ziraat", request.PaymentID, "orderId")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
 	}
@@ -304,7 +306,7 @@ func (p *ZiraatProvider) RefundPayment(ctx context.Context, request provider.Ref
 	}
 
 	// Get original order ID from log
-	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID("ziraat", request.PaymentID, "orderId")
+	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "ziraat", request.PaymentID, "orderId")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
 	}

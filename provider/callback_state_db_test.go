@@ -296,13 +296,23 @@ func TestCallbackStateOf(t *testing.T) {
 		{"paycell", session + "-none", CallbackClosed},
 		{"paycell", session + "-other", CallbackClosed},
 	} {
-		got, err := CallbackStateOf(ctx, tt.provider, tt.paymentID)
+		got, err := CallbackStateOf(ctx, testTenant, tt.provider, tt.paymentID)
 		if err != nil {
 			t.Fatalf("CallbackStateOf(%s, %s): %v", tt.provider, tt.paymentID, err)
 		}
 		if got != tt.want {
 			t.Errorf("CallbackStateOf(%s, %s) = %v, want %v", tt.provider, tt.paymentID, got, tt.want)
 		}
+	}
+
+	// The rows belong to tenant 1: another tenant sees none of them, and no tenant is refused.
+	for _, id := range []string{session + "-open", session + "-accepted"} {
+		if got, err := CallbackStateOf(ctx, 2, "paycell", id); err != nil || got != CallbackClosed {
+			t.Errorf("CallbackStateOf(tenant 2, %s) = %v, %v; want closed, as for a payment it does not have", id, got, err)
+		}
+	}
+	if _, err := CallbackStateOf(ctx, 0, "paycell", session+"-open"); !errors.Is(err, ErrNoTenant) {
+		t.Errorf("CallbackStateOf without a tenant: err = %v, want ErrNoTenant", err)
 	}
 }
 

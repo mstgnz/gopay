@@ -312,6 +312,20 @@ func GetProvider(tenantID int, providerName, environment string) (PaymentProvide
 // loadProvider is loadProviderFromDB; tests replace it to exercise the cache without a database.
 var loadProvider = loadProviderFromDB
 
+// TenantIDConfigKey names the tenant a provider instance serves in the config Initialize receives.
+// loadProviderFromDB sets it; providers pass it to every log lookup by payment id.
+const TenantIDConfigKey = "gopayTenantId"
+
+// TenantIDFromConfig returns the tenant set under TenantIDConfigKey, or 0 when it is missing or not a
+// positive number; a lookup with tenant 0 is refused.
+func TenantIDFromConfig(conf map[string]string) int {
+	id, err := strconv.Atoi(conf[TenantIDConfigKey])
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
 // loadProviderFromDB loads provider configuration from database and initializes it
 func loadProviderFromDB(tenantID int, providerName, environment string) (PaymentProvider, error) {
 	query := `
@@ -352,6 +366,8 @@ func loadProviderFromDB(tenantID int, providerName, environment string) (Payment
 
 	// Add environment to configs map (critical fix!)
 	configs["environment"] = environment
+	// Set after the stored rows, so a stored key of the same name cannot move the instance to another tenant.
+	configs[TenantIDConfigKey] = strconv.Itoa(tenantID)
 
 	// Get provider factory from registry
 	providerFactory, err := Get(providerName)
@@ -411,15 +427,21 @@ func AddProviderRequestToClientRequest(providerName, keyName string, providerReq
 	return nil
 }
 
-// GetProviderRequestFromLogWithPaymentID returns the first value of key at any depth in the payment's
-// log rows. 3D callback rows are skipped: the payer posts the callback and could plant the key there,
-// before CallbackFormKey at the top level and since then under it.
-func GetProviderRequestFromLogWithPaymentID(providerName string, paymentID string, key string) (string, error) {
+// ErrNoTenant is returned by a log lookup asked without a tenant: it would read every tenant's rows.
+var ErrNoTenant = errors.New("log lookup without a tenant")
+
+// GetProviderRequestFromLogWithPaymentID returns the first value of key at any depth in the tenant's
+// log rows of the payment. 3D callback rows are skipped: the payer posts the callback and could plant
+// the key there, before CallbackFormKey at the top level and since then under it.
+func GetProviderRequestFromLogWithPaymentID(tenantID int, providerName string, paymentID string, key string) (string, error) {
+	if tenantID <= 0 {
+		return "", ErrNoTenant
+	}
 	query := fmt.Sprintf(`
 		WITH RECURSIVE json_tree AS (
 			SELECT key, value
 			FROM %s, jsonb_each(request)
-			WHERE payment_id = $1 AND endpoint IS DISTINCT FROM $3
+			WHERE tenant_id = $4 AND payment_id = $1 AND endpoint IS DISTINCT FROM $3
 
 			UNION ALL
 
@@ -435,7 +457,7 @@ func GetProviderRequestFromLogWithPaymentID(providerName string, paymentID strin
 	`, providerName)
 
 	var result string
-	err := config.App().DB.QueryRow(query, paymentID, key, Complete3DEndpoint).Scan(&result)
+	err := config.App().DB.QueryRow(query, paymentID, key, Complete3DEndpoint, tenantID).Scan(&result)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("key %s not found", key)
@@ -457,8 +479,11 @@ var ErrLogValueNotFound = errors.New("not found")
 // Reading the object whole keeps its fields from one row. Only an object matches: a callback row holds
 // the payer's form fields as strings, under CallbackFormKey or (rows logged before it) at the top
 // level, so a payer cannot supply one.
-func GetPaymentRequestObjectFromLog(providerName, paymentID, key string) (string, error) {
-	where, args := paymentRows(true, []any{paymentID, key})
+func GetPaymentRequestObjectFromLog(tenantID int, providerName, paymentID, key string) (string, error) {
+	if tenantID <= 0 {
+		return "", ErrNoTenant
+	}
+	where, args := paymentRows(tenantID, true, []any{paymentID, key})
 	query := fmt.Sprintf(`
 		SELECT request ->> $2
 		FROM %s
@@ -482,15 +507,18 @@ func GetPaymentRequestObjectFromLog(providerName, paymentID, key string) (string
 	return result.String, nil
 }
 
-// paymentRows selects a payment's log rows by payment_id, passed as $1. withCallback adds its 3D
-// callback rows by request->>'paymentId', because LogError blanks payment_id when a callback fails;
-// Complete3DEndpoint is then appended to args as the next placeholder.
-func paymentRows(withCallback bool, args []any) (string, []any) {
+// paymentRows selects the tenant's log rows of a payment by payment_id, passed as $1; tenantID is
+// appended to args as the next placeholder. withCallback adds its 3D callback rows by
+// request->>'paymentId', because LogError blanks payment_id when a callback fails; Complete3DEndpoint
+// is then appended after it.
+func paymentRows(tenantID int, withCallback bool, args []any) (string, []any) {
+	args = append(args, tenantID)
+	tenant := len(args)
 	if !withCallback {
-		return `payment_id = $1`, args
+		return fmt.Sprintf(`tenant_id = $%d AND payment_id = $1`, tenant), args
 	}
 	args = append(args, Complete3DEndpoint)
-	return fmt.Sprintf(`(payment_id = $1 OR (endpoint = $%d AND request ->> 'paymentId' = $1))`, len(args)), args
+	return fmt.Sprintf(`tenant_id = $%d AND (payment_id = $1 OR (endpoint = $%d AND request ->> 'paymentId' = $1))`, tenant, len(args)), args
 }
 
 // Complete3DEndpoint is the endpoint recorded on a 3D callback's log row.
@@ -511,27 +539,30 @@ type LoggedOutcome struct {
 
 // GetThreeDStartOutcome returns the logged answer of the newest 3D start row for paymentID. LogResponse
 // sets payment_id from the answer, so a start that ended in a Go error (payment_id blanked) is not found.
-func GetThreeDStartOutcome(ctx context.Context, providerName, paymentID string) (LoggedOutcome, error) {
-	return loggedOutcome(ctx, providerName, Start3DEndpoint, "3D start", paymentID)
+func GetThreeDStartOutcome(ctx context.Context, tenantID int, providerName, paymentID string) (LoggedOutcome, error) {
+	return loggedOutcome(ctx, tenantID, providerName, Start3DEndpoint, "3D start", paymentID)
 }
 
 // GetThreeDCompleteOutcome returns the logged answer of the newest 3D callback row for paymentID.
 // Like the start, a callback that ended in a Go error has payment_id blanked and is not found.
-func GetThreeDCompleteOutcome(ctx context.Context, providerName, paymentID string) (LoggedOutcome, error) {
-	return loggedOutcome(ctx, providerName, Complete3DEndpoint, "3D callback", paymentID)
+func GetThreeDCompleteOutcome(ctx context.Context, tenantID int, providerName, paymentID string) (LoggedOutcome, error) {
+	return loggedOutcome(ctx, tenantID, providerName, Complete3DEndpoint, "3D callback", paymentID)
 }
 
-func loggedOutcome(ctx context.Context, providerName, endpoint, label, paymentID string) (LoggedOutcome, error) {
+func loggedOutcome(ctx context.Context, tenantID int, providerName, endpoint, label, paymentID string) (LoggedOutcome, error) {
+	if tenantID <= 0 {
+		return LoggedOutcome{}, ErrNoTenant
+	}
 	query := fmt.Sprintf(`
 		SELECT COALESCE(status, ''), COALESCE(error_code, ''), COALESCE(response ->> 'message', '')
 		FROM %s
-		WHERE endpoint = $1 AND payment_id = $2
+		WHERE tenant_id = $3 AND endpoint = $1 AND payment_id = $2
 		ORDER BY id DESC
 		LIMIT 1;
 	`, providerName)
 
 	var out LoggedOutcome
-	err := config.App().DB.QueryRowContext(ctx, query, endpoint, paymentID).Scan(&out.Status, &out.ErrorCode, &out.Message)
+	err := config.App().DB.QueryRowContext(ctx, query, endpoint, paymentID, tenantID).Scan(&out.Status, &out.ErrorCode, &out.Message)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return LoggedOutcome{}, fmt.Errorf("%s %w", label, ErrLogValueNotFound)
@@ -544,17 +575,20 @@ func loggedOutcome(ctx context.Context, providerName, endpoint, label, paymentID
 // GetThreeDCallbackRequest returns the request JSON of the newest 3D callback row for paymentID.
 // It matches request->>'paymentId', not the payment_id column, because LogError blanks that column
 // when the callback fails.
-func GetThreeDCallbackRequest(providerName, paymentID string) (string, error) {
+func GetThreeDCallbackRequest(tenantID int, providerName, paymentID string) (string, error) {
+	if tenantID <= 0 {
+		return "", ErrNoTenant
+	}
 	query := fmt.Sprintf(`
 		SELECT request::text
 		FROM %s
-		WHERE endpoint = $1 AND request ->> 'paymentId' = $2
+		WHERE tenant_id = $3 AND endpoint = $1 AND request ->> 'paymentId' = $2
 		ORDER BY id DESC
 		LIMIT 1;
 	`, providerName)
 
 	var result string
-	err := config.App().DB.QueryRow(query, Complete3DEndpoint, paymentID).Scan(&result)
+	err := config.App().DB.QueryRow(query, Complete3DEndpoint, paymentID, tenantID).Scan(&result)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("3D callback %w", ErrLogValueNotFound)
@@ -571,19 +605,22 @@ func GetThreeDCallbackRequest(providerName, paymentID string) (string, error) {
 // that repeats across sub-objects (e.g. referenceNumber exists in both providerProvisionRequest
 // and providerInquireRequest) cannot shadow the intended value. When several log rows share the
 // paymentID, the most recent row that actually contains the path wins.
-func GetProviderNestedRequestValueFromLog(providerName, paymentID, parentKey, childKey string) (string, error) {
-	return nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey, false)
+func GetProviderNestedRequestValueFromLog(tenantID int, providerName, paymentID, parentKey, childKey string) (string, error) {
+	return nestedRequestValueFromLog(tenantID, providerName, paymentID, parentKey, childKey, false)
 }
 
 // GetPaymentNestedRequestValueFromLog is GetProviderNestedRequestValueFromLog that also reads the
 // payment's 3D callback rows. A provision sent from a callback that then failed is logged only on that
 // row, whose payment_id LogError blanked; without it status, cancel and refund cannot find the provision.
-func GetPaymentNestedRequestValueFromLog(providerName, paymentID, parentKey, childKey string) (string, error) {
-	return nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey, true)
+func GetPaymentNestedRequestValueFromLog(tenantID int, providerName, paymentID, parentKey, childKey string) (string, error) {
+	return nestedRequestValueFromLog(tenantID, providerName, paymentID, parentKey, childKey, true)
 }
 
-func nestedRequestValueFromLog(providerName, paymentID, parentKey, childKey string, withCallback bool) (string, error) {
-	where, args := paymentRows(withCallback, []any{paymentID, parentKey, childKey})
+func nestedRequestValueFromLog(tenantID int, providerName, paymentID, parentKey, childKey string, withCallback bool) (string, error) {
+	if tenantID <= 0 {
+		return "", ErrNoTenant
+	}
+	where, args := paymentRows(tenantID, withCallback, []any{paymentID, parentKey, childKey})
 	query := fmt.Sprintf(`
 		SELECT request -> $2 ->> $3
 		FROM %s
