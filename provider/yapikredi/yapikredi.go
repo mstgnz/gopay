@@ -35,7 +35,7 @@ const (
 	approvedAlready = "2" // the same order was approved before
 	mdStatusOK      = "1"
 	txnStatusOK     = "1"
-	txnStatusFailed = "0" // assumed: the bank documents only 1
+	txnStatusFailed = "0" // unsuccessful, or a sale that was cancelled
 
 	// respCodeNoRecord is the agreement answer for an orderID the bank has never seen.
 	respCodeNoRecord = "E219"
@@ -517,7 +517,8 @@ func agreementOrderID(paymentID string) (string, bool, error) {
 // not know makes the answer pending: an unread reversal must never read as paid.
 func statusFromTransactions(paymentID string, txns []agreementTxn) (provider.PaymentStatus, string) {
 	var paid, saleFailed bool
-	var saleKey string
+	var saleKey, turnedKey string
+	var turned bool // a reversal row with status 0
 	var reversals, returns, returnReversals int
 	var unknown []string
 
@@ -542,6 +543,8 @@ func statusFromTransactions(paymentID string, txns []agreementTxn) (provider.Pay
 		case "sale_reverse", "capture_reverse":
 			if ok {
 				reversals++
+			} else {
+				turned, turnedKey = true, t.HostLogKey
 			}
 		case "return":
 			if ok {
@@ -571,6 +574,9 @@ func statusFromTransactions(paymentID string, txns []agreementTxn) (provider.Pay
 		return provider.StatusSuccessful, saleKey
 	case saleFailed:
 		return provider.StatusFailed, saleKey
+	case turned:
+		// A cancel turns the sale's own row into the reversal, so no sale row is left beside it.
+		return provider.StatusCancelled, turnedKey
 	default:
 		return provider.StatusPending, saleKey
 	}

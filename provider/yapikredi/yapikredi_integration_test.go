@@ -43,9 +43,34 @@ func sandboxProvider(t *testing.T) *YapiKrediProvider {
 	return p
 }
 
-// sandboxCard is test card 1 from the bank's public XML document (section 2.5).
+// sandboxCard is from the bank's public XML document (section 2.5). Several cards of that list are
+// declined with 0082; this one was approved on 2026-12-29.
 func sandboxCard() provider.CardInfo {
-	return provider.CardInfo{CardHolderName: "TEST KART", CardNumber: "4506349043174632", ExpireMonth: "02", ExpireYear: "29", CVV: "000"}
+	return provider.CardInfo{CardHolderName: "TEST KART", CardNumber: "4506349025539513", ExpireMonth: "03", ExpireYear: "29", CVV: "000"}
+}
+
+func sandboxSale(ctx context.Context, t *testing.T, p *YapiKrediProvider) string {
+	t.Helper()
+	sale, err := p.CreatePayment(ctx, provider.PaymentRequest{TenantID: 1, Amount: 1.01, Currency: "TRY", CardInfo: sandboxCard()})
+	if err != nil {
+		t.Fatalf("CreatePayment: %v", err)
+	}
+	if sale.Status != provider.StatusSuccessful {
+		t.Fatalf("sale status %s %s %s", sale.Status, sale.ErrorCode, sale.Message)
+	}
+	return sale.PaymentID
+}
+
+func assertSandboxStatus(ctx context.Context, t *testing.T, p *YapiKrediProvider, paymentID string, want provider.PaymentStatus) {
+	t.Helper()
+	got, err := p.GetPaymentStatus(ctx, provider.GetPaymentStatusRequest{PaymentID: paymentID})
+	if err != nil {
+		t.Fatalf("GetPaymentStatus: %v", err)
+	}
+	t.Logf("status of %s: %s %+v", paymentID, got.Status, got.ProviderResponse)
+	if got.Status != want {
+		t.Errorf("status %s, want %s", got.Status, want)
+	}
 }
 
 func TestSandboxSaleStatusCancel(t *testing.T) {
@@ -53,33 +78,34 @@ func TestSandboxSaleStatusCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	sale, err := p.CreatePayment(ctx, provider.PaymentRequest{TenantID: 1, Amount: 1.01, Currency: "TRY", CardInfo: sandboxCard()})
-	if err != nil {
-		t.Fatalf("CreatePayment: %v", err)
-	}
-	t.Logf("sale: %+v", sale)
-	if sale.Status != provider.StatusSuccessful {
-		t.Fatalf("sale status %s %s %s", sale.Status, sale.ErrorCode, sale.Message)
-	}
+	id := sandboxSale(ctx, t, p)
+	assertSandboxStatus(ctx, t, p, id, provider.StatusSuccessful)
 
-	status, err := p.GetPaymentStatus(ctx, provider.GetPaymentStatusRequest{PaymentID: sale.PaymentID})
-	if err != nil {
-		t.Fatalf("GetPaymentStatus: %v", err)
-	}
-	t.Logf("status after sale: %s %+v", status.Status, status.ProviderResponse)
-
-	cancelled, err := p.CancelPayment(ctx, provider.CancelRequest{PaymentID: sale.PaymentID})
+	cancelled, err := p.CancelPayment(ctx, provider.CancelRequest{PaymentID: id})
 	if err != nil {
 		t.Fatalf("CancelPayment: %v", err)
 	}
-	t.Logf("cancel: %+v", cancelled)
-
-	after, err := p.GetPaymentStatus(ctx, provider.GetPaymentStatusRequest{PaymentID: sale.PaymentID})
-	if err != nil {
-		t.Fatalf("GetPaymentStatus: %v", err)
+	if !cancelled.Success || cancelled.Status != provider.StatusCancelled {
+		t.Fatalf("cancel: %+v", cancelled)
 	}
-	// The agreement state names are not documented; this log line is how they are learned.
-	t.Logf("status after cancel: %s %+v", after.Status, after.ProviderResponse)
+	assertSandboxStatus(ctx, t, p, id, provider.StatusCancelled)
+}
+
+// The test system approves a same-day refund; the live one answers 0411 until its day end.
+func TestSandboxSalePartialRefund(t *testing.T) {
+	p := sandboxProvider(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	id := sandboxSale(ctx, t, p)
+	refund, err := p.RefundPayment(ctx, provider.RefundRequest{PaymentID: id, RefundAmount: 0.50, Currency: "TRY"})
+	if err != nil {
+		t.Fatalf("RefundPayment: %v", err)
+	}
+	if !refund.Success {
+		t.Fatalf("refund: %+v", refund)
+	}
+	assertSandboxStatus(ctx, t, p, id, provider.StatusRefunded)
 }
 
 func TestSandbox3DStart(t *testing.T) {

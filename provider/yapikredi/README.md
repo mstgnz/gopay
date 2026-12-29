@@ -42,8 +42,10 @@ there is no installment or commission inquiry.
 | Bank answer                                   | Status                              |
 | --------------------------------------------- | ----------------------------------- |
 | Sale row, txnStatus 1                         | successful                          |
-| + successful Sale_Reverse                     | cancelled                           |
-| + more successful Return than Return_Reverse  | refunded                            |
+| Sale_Reverse, txnStatus 0, no Sale row (the sale's own row after a cancel) | cancelled |
+| Sale row + successful Sale_Reverse            | cancelled                           |
+| Paid Sale row + Sale_Reverse with txnStatus 0 (failed reversal) | successful        |
+| Sale row + more successful Return than Return_Reverse, partial refunds included | refunded |
 | Sale row, txnStatus 0                         | failed                              |
 | A row with a state or txnStatus GoPay does not know, or none | pending, logged as a warning |
 | No record (E219), 3D, callback page open      | pending                             |
@@ -64,15 +66,22 @@ non-card fields (`saleRequest`, `oosRequest`, `*Response` keys). The 3D form's `
 bank-encrypted card; the log sanitizer blanks it. Bank messages pass through `safeBankText`: a schema
 rejection (which echoes the rejected value) becomes a generic text, and PAN-length digit runs are masked.
 
-## Not verified yet (verify in the bank's test system)
+## Seen in the bank's test system (2026-12-29)
 
-- The agreement `state` names. The code expects the transaction type names of the XML document
-  (Sale, Sale_Reverse, Return, Return_Reverse, Capture); anything else reads pending.
-- The agreement status element and its failure value. The sample says `txnStatus`, the field table
-  `txstatus`; all spellings are read. Only `1` is documented; `0` is assumed to mean failed.
-- The charset of real answers (iso-8859-9 is handled, and utf-16 with or without a BOM).
+- Answers are iso-8859-9 and spell the status `txnStatus`. States seen: `Sale`, `Sale_Reverse`, `Return`.
+- A cancel leaves one row: the sale's own, now `Sale_Reverse` with txnStatus `0` and the same hostLogKey.
+- Each refund adds its own `Return` row with txnStatus `1`; the `Sale` row stays.
+- A refused cancel (`0218`, refunded sale) changes no row. A declined non-3D sale leaves no record (`E219`).
+- Same-day refunds are approved there, so `0411` was not seen.
+- Test cards of the XML document, section 2.5: four were approved, five answered `0082`, one `0041`, one `0005`.
+
+## Not verified yet
+
+- The states `Return_Reverse`, `Capture` and `Capture_Reverse`: the code reads the last two like `Sale` and
+  `Sale_Reverse`, but no real answer has shown any of the three.
+- That a cancel refused after the day end (`0211`) leaves the `Sale` row unchanged.
 - That the bank keeps the `?state=` query of `merchantReturnURL` when it posts back.
 - That the bank's response MAC uses the same amount format GoPay sends.
 
-`yapikredi_integration_test.go` (`-tags integration`) runs a sale, status and cancel against the
-test system and logs the agreement rows; it only works from a whitelisted IP.
+`yapikredi_integration_test.go` (`-tags integration`) runs a sale with status and cancel, a sale with a
+partial refund, and a 3D start against the test system; it only works from a whitelisted IP.

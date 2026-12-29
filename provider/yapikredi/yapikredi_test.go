@@ -677,7 +677,13 @@ func TestGetPaymentStatusFromAgreement(t *testing.T) {
 	}{
 		{"paid", []string{row("Sale", "1", "K1")}, provider.StatusSuccessful},
 		{"cancelled", []string{row("Sale", "1", "K1"), row("Sale_Reverse", "1", "K2")}, provider.StatusCancelled},
+		// The bank's real answer to a cancelled sale: the sale's own row turns, no Sale row is left.
+		{"cancelled, sale row turned", []string{row("Sale_Reverse", "0", "K1")}, provider.StatusCancelled},
+		{"cancelled, capture row turned", []string{row("Capture_Reverse", "0", "K1")}, provider.StatusCancelled},
+		{"failed reversal beside a paid sale", []string{row("Sale", "1", "K1"), row("Sale_Reverse", "0", "K2")}, provider.StatusSuccessful},
+		{"failed reversal beside a declined sale", []string{row("Sale", "0", "K1"), row("Sale_Reverse", "0", "K2")}, provider.StatusFailed},
 		{"refunded", []string{row("Sale", "1", "K1"), row("Return", "1", "K2")}, provider.StatusRefunded},
+		{"refunded in two parts", []string{row("Return", "1", "K2"), row("Return", "1", "K3"), row("Sale", "1", "K1")}, provider.StatusRefunded},
 		{"refund reversed", []string{row("Sale", "1", "K1"), row("Return", "1", "K2"), row("Return_Reverse", "1", "K3")}, provider.StatusSuccessful},
 		{"failed refund ignored", []string{row("Sale", "1", "K1"), row("Return", "0", "K2")}, provider.StatusSuccessful},
 		{"declined sale", []string{row("Sale", "0", "K1")}, provider.StatusFailed},
@@ -708,6 +714,18 @@ func TestGetPaymentStatusFromAgreement(t *testing.T) {
 				t.Error("masked card number reached the response")
 			}
 		})
+	}
+}
+
+func TestGetPaymentStatusCancelledKeepsTheSaleKey(t *testing.T) {
+	h := newHarness(t)
+	h.bank.reply = agreementReply(row("Sale_Reverse", "0", "SALEKEY"))
+	resp, err := h.p.GetPaymentStatus(context.Background(), provider.GetPaymentStatusRequest{PaymentID: "GP2611241230450ABCDE"})
+	if err != nil {
+		t.Fatalf("GetPaymentStatus: %v", err)
+	}
+	if resp.TransactionID != "SALEKEY" {
+		t.Errorf("transaction id %q, want the sale's key", resp.TransactionID)
 	}
 }
 
@@ -848,6 +866,7 @@ func TestCancelPayment(t *testing.T) {
 		{name: "cancelled", rows: paid, opStatus: 200, opBody: `<approved>1</approved><hostlogkey>REVKEY</hostlogkey>`, success: true, status: provider.StatusCancelled, reversed: true},
 		{name: "day closed", rows: paid, opStatus: 200, opBody: `<approved>0</approved><respCode>0211</respCode><respText>GRUP KAPAMA YAPILMIS</respText>`, status: provider.StatusSuccessful, code: "0211", reversed: true},
 		{name: "already cancelled", rows: []string{row("Sale", "1", "SALEKEY"), row("Sale_Reverse", "1", "R")}, success: true, status: provider.StatusCancelled},
+		{name: "already cancelled, sale row turned", rows: []string{row("Sale_Reverse", "0", "SALEKEY")}, success: true, status: provider.StatusCancelled},
 		{name: "refunded", rows: []string{row("Sale", "1", "SALEKEY"), row("Return", "1", "R")}, status: provider.StatusRefunded, code: errCodeNotCancellable},
 		{name: "no answer", rows: paid, opStatus: 504, reversed: true, wantErr: true},
 		{name: "no record", wantErr: true},
@@ -898,13 +917,15 @@ func TestRefundPayment(t *testing.T) {
 		opBody   string
 		success  bool
 		code     string
+		message  string
 		returned bool
 		wantErr  bool
 	}{
 		{name: "refunded", req: provider.RefundRequest{RefundAmount: 50.5}, rows: paid, opStatus: 200, opBody: `<approved>1</approved><hostlogkey>RETKEY</hostlogkey>`, success: true, returned: true},
 		{name: "second partial refund", req: provider.RefundRequest{RefundAmount: 10}, rows: []string{row("Sale", "1", "SALEKEY"), row("Return", "1", "R")}, opStatus: 200, opBody: `<approved>1</approved>`, success: true, returned: true},
 		{name: "not settled yet", req: provider.RefundRequest{RefundAmount: 50.5}, rows: paid, opStatus: 200, opBody: `<approved>0</approved><respCode>0411</respCode>`, code: "0411", returned: true},
-		{name: "cancelled payment", req: provider.RefundRequest{RefundAmount: 1}, rows: []string{row("Sale", "1", "SALEKEY"), row("Sale_Reverse", "1", "R")}, code: errCodeNotRefundable},
+		{name: "cancelled payment", req: provider.RefundRequest{RefundAmount: 1}, rows: []string{row("Sale", "1", "SALEKEY"), row("Sale_Reverse", "1", "R")}, code: errCodeNotRefundable, message: "Payment is cancelled, it cannot be refunded"},
+		{name: "cancelled payment, sale row turned", req: provider.RefundRequest{RefundAmount: 1}, rows: []string{row("Sale_Reverse", "0", "SALEKEY")}, code: errCodeNotRefundable, message: "Payment is cancelled, it cannot be refunded"},
 		{name: "zero amount", req: provider.RefundRequest{}, rows: paid, wantErr: true},
 		{name: "foreign currency", req: provider.RefundRequest{RefundAmount: 1, Currency: "EUR"}, rows: paid, wantErr: true},
 		{name: "no answer", req: provider.RefundRequest{RefundAmount: 1}, rows: paid, opStatus: 504, returned: true, wantErr: true},
@@ -935,6 +956,9 @@ func TestRefundPayment(t *testing.T) {
 			}
 			if resp.Success != tc.success || resp.ErrorCode != tc.code {
 				t.Errorf("got success %v code %q", resp.Success, resp.ErrorCode)
+			}
+			if tc.message != "" && resp.Message != tc.message {
+				t.Errorf("message %q, want %q", resp.Message, tc.message)
 			}
 			if tc.returned {
 				ret := h.bank.requests[1].Return
