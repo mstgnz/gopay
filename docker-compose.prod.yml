@@ -1,7 +1,7 @@
 services:
   # Load Balancer - Routes traffic to API replicas
   nginx:
-    image: nginx:alpine
+    image: nginx:1.30.9-alpine
     container_name: gopay-nginx
     restart: always
     # Loopback only: the host nginx is the one way in. The api trusts the X-Real-IP this nginx
