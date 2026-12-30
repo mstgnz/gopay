@@ -31,6 +31,12 @@ internet banking (Üye İşyeri - Posnet - Bilgilerim - IP İşlemleri).
   the bank answers `0211`; use refund.
 - **Refund**: `return`, partial and repeated allowed up to the sale amount. Before the day end the
   bank answers `0411`; use cancel. GoPay never switches between the two on its own.
+- **Duplicate guard**: GoPay records each cancel and refund before sending it. When the bank's answer to
+  GoPay is lost, the next cancel or refund of that payment first reads the `agreement` rows: one that landed is answered as done
+  and not sent again, one that did not is sent. Until that is certain (two minutes after an operation that
+  was not approved, or rows GoPay cannot read) the answer is 409. A retry after a success GoPay recorded but
+  the consumer never received is a new refund. Refunds made in the bank's own panel are unknown to GoPay, so a
+  lost answer after one stays 409 until the operation is closed by hand.
 - **Status**: the `agreement` service, by orderID (`TDS_` + XID for 3D). Cancel and refund read the
   sale's hostLogKey from it too, so they do not depend on GoPay's log rows.
 
@@ -66,7 +72,7 @@ non-card fields (`saleRequest`, `oosRequest`, `*Response` keys). The 3D form's `
 bank-encrypted card; the log sanitizer blanks it. Bank messages pass through `safeBankText`: a schema
 rejection (which echoes the rejected value) becomes a generic text, and PAN-length digit runs are masked.
 
-## Seen in the bank's test system (2026-12-29)
+## Seen in the bank's test system (2026-12-29 and 2026-12-30)
 
 - Answers are iso-8859-9 and spell the status `txnStatus`. States seen: `Sale`, `Sale_Reverse`, `Return`.
 - A cancel leaves one row: the sale's own, now `Sale_Reverse` with txnStatus `0` and the same hostLogKey.
@@ -74,14 +80,19 @@ rejection (which echoes the rejected value) becomes a generic text, and PAN-leng
 - A refused cancel (`0218`, refunded sale) changes no row. A declined non-3D sale leaves no record (`E219`).
 - Same-day refunds are approved there, so `0411` was not seen.
 - Test cards of the XML document, section 2.5: four were approved, five answered `0082`, one `0041`, one `0005`.
+- A full 3D sale through the API: the bank posts back with the `?state=` query of `merchantReturnURL` intact, and
+  both of its response MACs verify with the amount format GoPay sends.
+- Status, cancel and partial refund of a 3D sale behave as for a non-3D one, under `TDS_` + XID.
+- A 3D start with another provider's test card is accepted; the authentication then fails and nothing is charged.
 
 ## Not verified yet
 
 - The states `Return_Reverse`, `Capture` and `Capture_Reverse`: the code reads the last two like `Sale` and
   `Sale_Reverse`, but no real answer has shown any of the three.
 - That a cancel refused after the day end (`0211`) leaves the `Sale` row unchanged.
-- That the bank keeps the `?state=` query of `merchantReturnURL` when it posts back.
-- That the bank's response MAC uses the same amount format GoPay sends.
+- How an agreement row writes a whole-lira amount: `1,01` and `0,5` were seen, so `1` is read as one lira.
+- That a refund before the day end answers `0411` in production; the test system approves it.
 
-`yapikredi_integration_test.go` (`-tags integration`) runs a sale with status and cancel, a sale with a
-partial refund, and a 3D start against the test system; it only works from a whitelisted IP.
+`yapikredi_integration_test.go` (`-tags integration`) runs a sale with status and cancel, a sale with
+two partial refunds, a sale with a whole-lira refund, and a 3D start against the test system, and checks what
+the duplicate guard reads after each cancel and refund; it only works from a whitelisted IP.

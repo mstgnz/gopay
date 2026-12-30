@@ -970,6 +970,70 @@ func TestRefundPayment(t *testing.T) {
 	}
 }
 
+var _ provider.RefundLedgerReader = (*YapiKrediProvider)(nil)
+
+func amountRow(state, txnStatus, amount string) string {
+	return fmt.Sprintf(`<amount>%s</amount><state>%s</state><txnStatus>%s</txnStatus><hostLogKey>K</hostLogKey>`, amount, state, txnStatus)
+}
+
+func TestRefundLedger(t *testing.T) {
+	sale := amountRow("Sale", "1", "1,01")
+	cases := []struct {
+		name     string
+		reply    func(posnetRequest) (int, string)
+		refunded int64
+		reversed bool
+		wantErr  bool
+	}{
+		{name: "nothing returned", reply: agreementReply(sale)},
+		// The bank's real answer to a 0.50 refund of a 1.01 sale (2026-12-30).
+		{name: "one refund", reply: agreementReply(sale, amountRow("Return", "1", "0,5")), refunded: 50},
+		{name: "two partial refunds", reply: agreementReply(sale, amountRow("Return", "1", "0,5"), amountRow("Return", "1", "0,25")), refunded: 75},
+		{name: "whole lira", reply: agreementReply(amountRow("Sale", "1", "1500"), amountRow("Return", "1", "1200")), refunded: 120000},
+		{name: "unsuccessful refund returned nothing", reply: agreementReply(sale, amountRow("Return", "0", "0,5"))},
+		{name: "cancelled, sale row turned", reply: agreementReply(amountRow("Sale_Reverse", "0", "1,01")), reversed: true},
+		{name: "cancelled, own row", reply: agreementReply(sale, amountRow("Sale_Reverse", "1", "1,01")), reversed: true},
+		{name: "failed reversal", reply: agreementReply(sale, amountRow("Sale_Reverse", "0", "1,01"))},
+
+		{name: "reversed refund", reply: agreementReply(sale, amountRow("Return", "1", "0,5"), amountRow("Return_Reverse", "1", "0,5")), wantErr: true},
+		{name: "reversed refund, its own row turned", reply: agreementReply(sale, amountRow("Return_Reverse", "0", "0,5")), wantErr: true},
+		{name: "unknown state", reply: agreementReply(sale, amountRow("Mystery", "1", "0,5")), wantErr: true},
+		{name: "unknown status", reply: agreementReply(sale, amountRow("Return", "9", "0,5")), wantErr: true},
+		{name: "no sale row", reply: agreementReply(amountRow("Return", "1", "0,5")), wantErr: true},
+		{name: "amount with a point", reply: agreementReply(sale, amountRow("Return", "1", "0.5")), wantErr: true},
+		{name: "amount with thousands separator", reply: agreementReply(sale, amountRow("Return", "1", "1.200,50")), wantErr: true},
+		{name: "amount missing", reply: agreementReply(sale, amountRow("Return", "1", "")), wantErr: true},
+		{name: "no record", reply: noRecord, wantErr: true},
+		{name: "bank down", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.bank.reply = tc.reply
+			led, err := h.p.RefundLedger(context.Background(), "GP2611241230450ABCDE", 5)
+			// The rows behind the guard's decision stay on the operation's log row, refused ones included.
+			if tc.reply != nil && (len(h.logs) != 1 || h.logs[0].key != "ledgerResponse") {
+				t.Errorf("logged %+v, want the agreement rows under ledgerResponse", h.logs)
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("want an error, got %+v", led)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RefundLedger: %v", err)
+			}
+			if led.RefundedMinor != tc.refunded || led.Reversed != tc.reversed {
+				t.Errorf("ledger %+v, want refunded %d reversed %v", led, tc.refunded, tc.reversed)
+			}
+			if n := h.bank.count(func(r posnetRequest) bool { return r.Agreement == nil }); n != 0 {
+				t.Errorf("reading the ledger sent %d other requests", n)
+			}
+		})
+	}
+}
+
 // The logged copy of the real 3D form must lose posnetData2 and keep the rest.
 func TestThreeDFormIsSanitizedForTheLog(t *testing.T) {
 	h := newHarness(t)

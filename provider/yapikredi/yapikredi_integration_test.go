@@ -73,6 +73,17 @@ func assertSandboxStatus(ctx context.Context, t *testing.T, p *YapiKrediProvider
 	}
 }
 
+func assertSandboxLedger(ctx context.Context, t *testing.T, p *YapiKrediProvider, paymentID string, want provider.RefundLedger) {
+	t.Helper()
+	got, err := p.RefundLedger(ctx, paymentID, 0)
+	if err != nil {
+		t.Fatalf("RefundLedger: %v", err)
+	}
+	if got != want {
+		t.Errorf("ledger of %s: %+v, want %+v", paymentID, got, want)
+	}
+}
+
 func TestSandboxSaleStatusCancel(t *testing.T) {
 	p := sandboxProvider(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -89,6 +100,7 @@ func TestSandboxSaleStatusCancel(t *testing.T) {
 		t.Fatalf("cancel: %+v", cancelled)
 	}
 	assertSandboxStatus(ctx, t, p, id, provider.StatusCancelled)
+	assertSandboxLedger(ctx, t, p, id, provider.RefundLedger{Reversed: true})
 }
 
 // The test system approves a same-day refund; the live one answers 0411 until its day end.
@@ -97,15 +109,23 @@ func TestSandboxSalePartialRefund(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	id := sandboxSale(ctx, t, p)
-	refund, err := p.RefundPayment(ctx, provider.RefundRequest{PaymentID: id, RefundAmount: 0.50, Currency: "TRY"})
-	if err != nil {
-		t.Fatalf("RefundPayment: %v", err)
+	// Two refunds of one sale, then a whole-lira one, which shows how the bank writes an amount without kuruş.
+	for _, refunds := range [][]float64{{0.50, 0.25}, {1.00}} {
+		id := sandboxSale(ctx, t, p)
+		var total int64
+		for _, amount := range refunds {
+			refund, err := p.RefundPayment(ctx, provider.RefundRequest{PaymentID: id, RefundAmount: amount, Currency: "TRY"})
+			if err != nil {
+				t.Fatalf("RefundPayment: %v", err)
+			}
+			if !refund.Success {
+				t.Fatalf("refund: %+v", refund)
+			}
+			total += provider.MinorUnits(amount)
+			assertSandboxLedger(ctx, t, p, id, provider.RefundLedger{RefundedMinor: total})
+		}
+		assertSandboxStatus(ctx, t, p, id, provider.StatusRefunded)
 	}
-	if !refund.Success {
-		t.Fatalf("refund: %+v", refund)
-	}
-	assertSandboxStatus(ctx, t, p, id, provider.StatusRefunded)
 }
 
 func TestSandbox3DStart(t *testing.T) {

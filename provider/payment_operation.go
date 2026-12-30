@@ -28,7 +28,7 @@ const (
 )
 
 // operationSettleAfter is how old an open operation must be before the provider's ledger may call it
-// not landed: the handler gives up after 30 s and the provider client after 45 s, so by then a call
+// not landed: the handler gives up after 30 s and the slowest provider client after 60 s, so by then a call
 // has ended, and a pending one lost its close.
 const operationSettleAfter = 2 * time.Minute
 

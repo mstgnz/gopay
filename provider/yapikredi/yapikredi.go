@@ -62,7 +62,10 @@ const (
 	errCodeNotRefundable  = "NOT_REFUNDABLE"
 )
 
-var paymentIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+var (
+	paymentIDPattern       = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	agreementAmountPattern = regexp.MustCompile(`^(\d+)(?:,(\d{1,2}))?$`)
+)
 
 // YapiKrediProvider implements provider.PaymentProvider for Yapı Kredi Posnet (XML service + 3D).
 type YapiKrediProvider struct {
@@ -399,6 +402,42 @@ func (p *YapiKrediProvider) RefundPayment(ctx context.Context, request provider.
 	return out, nil
 }
 
+// RefundLedger reads what the bank recorded as returned for a payment, from the agreement service.
+// Anything GoPay cannot read for certain is an error, because the guard must not decide on it.
+func (p *YapiKrediProvider) RefundLedger(ctx context.Context, paymentID string, logID int64) (provider.RefundLedger, error) {
+	p.logID = logID
+	view, err := p.agreement(ctx, paymentID)
+	if err != nil {
+		return provider.RefundLedger{}, err
+	}
+	p.record("ledgerResponse", map[string]any{"transactions": view.transactionsForResponse()})
+	if !view.found {
+		return provider.RefundLedger{}, fmt.Errorf("yapikredi: the bank has no record of %s", paymentID)
+	}
+	if view.status == provider.StatusPending {
+		return provider.RefundLedger{}, fmt.Errorf("yapikredi: the bank's rows for %s give no verdict", paymentID)
+	}
+
+	ledger := provider.RefundLedger{Reversed: view.status == provider.StatusCancelled}
+	for _, t := range view.txns {
+		switch strings.ToLower(t.State) {
+		case "return":
+			if t.status() != txnStatusOK {
+				continue // unsuccessful: nothing was returned
+			}
+			returned, err := agreementKurus(t.Amount)
+			if err != nil {
+				return provider.RefundLedger{}, fmt.Errorf("yapikredi: refund row of %s: %w", paymentID, err)
+			}
+			ledger.RefundedMinor += returned
+		case "return_reverse":
+			// Never seen in a real answer, so its effect on the returned total is not known.
+			return provider.RefundLedger{}, fmt.Errorf("yapikredi: %s has a reversed refund", paymentID)
+		}
+	}
+	return ledger, nil
+}
+
 // paymentFields are the request values every payment sends, already in Posnet format.
 type paymentFields struct {
 	amount, currency, installment  string
@@ -650,6 +689,16 @@ func kurus(amount float64) (string, error) {
 		return "", errors.New("amount must be greater than 0")
 	}
 	return strconv.FormatInt(int64(v), 10), nil
+}
+
+// agreementKurus reads an agreement row's amount: lira with a decimal comma and no trailing zeros
+// ("1,01", "0,5"), unlike requests, which carry kuruş. Any other form is refused, never guessed.
+func agreementKurus(amount string) (int64, error) {
+	m := agreementAmountPattern.FindStringSubmatch(amount)
+	if m == nil {
+		return 0, fmt.Errorf("unreadable amount %q", amount)
+	}
+	return strconv.ParseInt(m[1]+(m[2] + "00")[:2], 10, 64)
 }
 
 // posnetCurrency maps GoPay's currency to Posnet's code. Only Turkish lira is enabled.
