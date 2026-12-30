@@ -44,7 +44,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.26.11'
+        go-version: '1.26.12'
 
     - name: Download dependencies
       run: go mod download
@@ -74,7 +74,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.26.11'
+        go-version: '1.26.12'
 
     # Only issues introduced by the change fail the job; the existing backlog is tracked separately.
     - name: Run golangci-lint
@@ -94,7 +94,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.26.11'
+        go-version: '1.26.12'
 
     # Fails on a known vulnerability the code reaches, in a module or in the Go standard library.
     # Pinned: a new govulncheck release can change what it reports.
@@ -114,7 +114,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.26.11'
+        go-version: '1.26.12'
 
     - name: Build application
       run: |
