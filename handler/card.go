@@ -264,10 +264,19 @@ func (h *CardHandler) PayWithCard(w http.ResponseWriter, r *http.Request) {
 		ClientUserAgent:  r.Header.Get("User-Agent"),
 	}, body.Use3D)
 	if err != nil {
-		h.writeServiceError(w, "Payment failed", err)
+		h.writePayError(w, err)
 		return
 	}
 	response.Return(w, http.StatusOK, resp.Success, resp.Message, resp)
+}
+
+// writePayError answers a saved-card payment that did not start, like any other payment start.
+func (h *CardHandler) writePayError(w http.ResponseWriter, err error) {
+	if errors.Is(err, provider.ErrCardStorageUnsupported) || errors.Is(err, provider.ErrSavedCardNotFound) {
+		h.writeServiceError(w, "Payment failed", err)
+		return
+	}
+	writePaymentStartError(w, err)
 }
 
 // writeServiceError maps card-service errors to appropriate HTTP status codes.
@@ -277,8 +286,6 @@ func (h *CardHandler) writeServiceError(w http.ResponseWriter, message string, e
 		response.Error(w, http.StatusBadRequest, "Provider does not support card storage", err)
 	case errors.Is(err, provider.ErrSavedCardNotFound):
 		response.Error(w, http.StatusNotFound, "Saved card not found", err)
-	case errors.Is(err, provider.ErrPaymentStartInFlight):
-		response.ErrorWithCode(w, http.StatusConflict, message, provider.CodePaymentInProgress, err)
 	default:
 		response.Error(w, http.StatusInternalServerError, message, err)
 	}

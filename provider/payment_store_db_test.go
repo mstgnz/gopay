@@ -120,11 +120,11 @@ func TestPaymentStoreFinds(t *testing.T) {
 	}
 
 	got, err := store.FindPayment(ctx, PaymentKey{TenantID: 1, Provider: "paycell", Environment: "sandbox", ProviderPaymentID: ppid})
-	if err != nil || got != newer {
-		t.Errorf("FindPayment = %d, %v; want the newest row %d", got, err, newer)
+	if want := (PaymentRow{ID: newer, Amount: 12.34, Currency: "TRY"}); err != nil || got != want {
+		t.Errorf("FindPayment = %+v, %v; want the newest row %+v", got, err, want)
 	}
-	if got, err := store.FindPayment(ctx, PaymentKey{TenantID: 2, Provider: "paycell", Environment: "sandbox", ProviderPaymentID: ppid}); err != nil || got != other {
-		t.Errorf("tenant 2 = %d, %v; want %d", got, err, other)
+	if got, err := store.FindPayment(ctx, PaymentKey{TenantID: 2, Provider: "paycell", Environment: "sandbox", ProviderPaymentID: ppid}); err != nil || got.ID != other {
+		t.Errorf("tenant 2 = %+v, %v; want %d", got, err, other)
 	}
 	for _, key := range []PaymentKey{
 		{TenantID: 1, Provider: "nkolay", Environment: "sandbox", ProviderPaymentID: ppid},
@@ -210,14 +210,15 @@ func (s startLogStore) FindPaymentByStartLog(_ context.Context, tenantID int, pr
 	return 0, ErrPaymentRowNotFound
 }
 
-func (s startLogStore) FindPayment(context.Context, PaymentKey) (int64, error) {
-	return s.byID["X1"], nil
+func (s startLogStore) FindPayment(context.Context, PaymentKey) (PaymentRow, error) {
+	return PaymentRow{ID: s.byID["X1"]}, nil
 }
 
 // cardStorageStub is a saved-card provider whose wallet calls are counted.
 type cardStorageStub struct {
 	stubProvider
-	pays int
+	pays   int
+	answer PaymentResponse // the next answer when its status is set
 }
 
 func (c *cardStorageStub) Clone() PaymentProvider { return c }
@@ -238,10 +239,18 @@ func (c *cardStorageStub) DeleteProviderCard(context.Context, DeleteCardRequest)
 }
 func (c *cardStorageStub) PayWithSavedCard(context.Context, SavedCardPaymentRequest) (*PaymentResponse, error) {
 	c.pays++
+	if c.answer.Status != "" {
+		answer := c.answer
+		return &answer, nil
+	}
 	return &PaymentResponse{Success: true, Status: StatusSuccessful, PaymentID: "SC1"}, nil
 }
 func (c *cardStorageStub) Create3DPaymentWithSavedCard(context.Context, SavedCardPaymentRequest) (*PaymentResponse, error) {
 	c.pays++
+	if c.answer.Status != "" {
+		answer := c.answer
+		return &answer, nil
+	}
 	return &PaymentResponse{Success: true, Status: StatusPending, PaymentID: "SC3D"}, nil
 }
 
@@ -293,6 +302,19 @@ func TestPaySavedCardRecordsOrRefuses(t *testing.T) {
 		}
 		if evs := store.events[1]; len(evs) != 1 || evs[0].ProviderPaymentID != resp.PaymentID {
 			t.Errorf("use3D=%v: events %+v", use3D, evs)
+		}
+	}
+
+	// A charge the provider is not sure about stays open; a refused 3D start charged nothing.
+	stub.answer = PaymentResponse{Status: StatusFailed, ResultCode: ResultUnknown, PaymentID: "SC2"}
+	for use3D, want := range map[bool]PaymentStatus{false: StatusPending, true: StatusFailed} {
+		store := newFakeStore()
+		resp, err := NewCardService(&recLogger{}, repo, nil, store).PaySavedCard(ctx, "sandbox", "paycell", cardID, req, use3D)
+		if err != nil || resp.Success || resp.Status != want || resp.ResultCode != ResultUnknown {
+			t.Errorf("unsure, use3D=%v: %+v, %v; want %s", use3D, resp, err, want)
+		}
+		if evs := store.events[1]; len(evs) != 1 || evs[0].PaymentStatus != want {
+			t.Errorf("unsure, use3D=%v: recorded %+v, want %s", use3D, evs, want)
 		}
 	}
 }

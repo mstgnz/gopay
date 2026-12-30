@@ -53,7 +53,6 @@ func TestStartSendsThePlainAmountSigned(t *testing.T) {
 	providertest.RequireDB(t)
 	ctx := context.Background()
 	p, bank := newBankProvider(t)
-	bank.On(http.MethodPost, endpointPaymentInstallments, commissionTable)
 	bank.On(http.MethodPost, endpointPayment, `{"RESPONSE_CODE":2,"REFERENCE_CODE":"IKSIRPF1","BANK_REQUEST_MESSAGE":"<form>\r\n  <input></form>"}`)
 	res, err := p.Create3DPayment(ctx, providertest.PaymentRequest())
 	if err != nil || res.Status != provider.StatusPending || res.PaymentID != "IKSIRPF1" || res.HTML != "<form><input></form>" {
@@ -77,10 +76,9 @@ func TestStartSendsThePlainAmountSigned(t *testing.T) {
 		t.Errorf("callback state %+v, %v", state, err)
 	}
 
-	bank.On(http.MethodPost, endpointPaymentInstallments, `{}`)
-	before := len(bank.Requests())
-	if res, err := p.CreatePayment(ctx, providertest.PaymentRequest()); err == nil || len(bank.Requests())-before != 1 {
-		t.Errorf("a payment went on without the instalment table: %+v, %v", res, err)
+	// What the payer is asked for and told later is the amount sent, not a commission estimate.
+	if res.Amount != 123.45 || state.Amount != 123.45 {
+		t.Errorf("answered %v and kept %v, want the 123.45 sent", res.Amount, state.Amount)
 	}
 	for _, start := range []func(context.Context, provider.PaymentRequest) (*provider.PaymentResponse, error){p.CreatePayment, p.Create3DPayment} {
 		if _, err := start(ctx, provider.PaymentRequest{}); err == nil {

@@ -36,10 +36,11 @@ func (r paymentRecorder) beginOperation(ctx context.Context, p any, key PaymentK
 	}
 
 	target := OperationTarget{PaymentKey: key}
-	target.PaymentRowID, err = store.FindPayment(ctx, key)
+	row, err := store.FindPayment(ctx, key)
 	if err != nil && !errors.Is(err, ErrPaymentRowNotFound) {
 		return 0, false, operationNotRecorded(key, "payment lookup", err)
 	}
+	target.PaymentRowID = row.ID
 
 	open, err := store.UnsettledOperation(ctx, target)
 	if err != nil {
@@ -97,7 +98,7 @@ func (r paymentRecorder) recordRefundedBefore(ctx context.Context, ledger Refund
 		if err != nil {
 			return err
 		}
-		if led.RefundedMinor < MinorUnits(recorded) {
+		if led.RefundedMinor < MinorUnits(recorded.Amount) {
 			return errors.New("the ledger does not list every recorded refund yet")
 		}
 		return r.store.RecordRefundedBefore(ctx, opID, led.RefundedMinor)

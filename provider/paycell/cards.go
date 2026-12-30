@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/mstgnz/gopay/provider"
@@ -122,14 +121,6 @@ type PaycellDeleteCardResponse struct {
 	ResponseHeader PaycellResponseHeader `json:"responseHeader"`
 }
 
-// normalizeMsisdn strips the Turkish country code so the number is the 10-digit form Paycell expects.
-func normalizeMsisdn(phone string) string {
-	phone = strings.TrimSpace(phone)
-	phone = strings.TrimPrefix(phone, "+90")
-	phone = strings.TrimPrefix(phone, "90")
-	return phone
-}
-
 // cardRequestHeader builds the common request header for the tpay card services. Unlike
 // getCardTokenSecure (payment management), these services authenticate via applicationName/
 // applicationPwd in the header and do not carry a hashData field (same as provisionAll).
@@ -149,7 +140,7 @@ func (p *PaycellProvider) SendCardOTP(ctx context.Context, request provider.Card
 	p.logID = request.LogID
 	p.clientIP = request.ClientIP
 
-	msisdn := normalizeMsisdn(request.MSISDN)
+	msisdn := provider.NormalizeMSISDN(request.MSISDN)
 	if len(msisdn) != 10 {
 		return nil, errors.New("paycell: msisdn must be 10 digits")
 	}
@@ -198,7 +189,7 @@ func (p *PaycellProvider) ValidateCardOTP(ctx context.Context, request provider.
 	p.logID = request.LogID
 	p.clientIP = request.ClientIP
 
-	msisdn := normalizeMsisdn(request.MSISDN)
+	msisdn := provider.NormalizeMSISDN(request.MSISDN)
 	if request.ReferenceNumber == "" {
 		return nil, errors.New("paycell: referenceNumber is required")
 	}
@@ -250,7 +241,7 @@ func (p *PaycellProvider) RegisterCard(ctx context.Context, request provider.Reg
 	p.logID = request.LogID
 	p.clientIP = request.ClientIP
 
-	msisdn := normalizeMsisdn(request.MSISDN)
+	msisdn := provider.NormalizeMSISDN(request.MSISDN)
 	if len(msisdn) != 10 {
 		return nil, errors.New("paycell: msisdn must be 10 digits")
 	}
@@ -321,7 +312,7 @@ func (p *PaycellProvider) ListProviderCards(ctx context.Context, request provide
 	p.logID = request.LogID
 	p.clientIP = request.ClientIP
 
-	msisdn := normalizeMsisdn(request.MSISDN)
+	msisdn := provider.NormalizeMSISDN(request.MSISDN)
 	if len(msisdn) != 10 {
 		return nil, errors.New("paycell: msisdn must be 10 digits")
 	}
@@ -377,7 +368,7 @@ func (p *PaycellProvider) DeleteProviderCard(ctx context.Context, request provid
 	p.logID = request.LogID
 	p.clientIP = request.ClientIP
 
-	msisdn := normalizeMsisdn(request.MSISDN)
+	msisdn := provider.NormalizeMSISDN(request.MSISDN)
 	if request.ProviderCardID == "" {
 		return nil, errors.New("paycell: providerCardId is required")
 	}
@@ -457,7 +448,7 @@ func (p *PaycellProvider) Create3DPaymentWithSavedCard(ctx context.Context, requ
 
 	// Persist the saved cardId on the same log row so Complete3DPayment can detect the
 	// saved-card flow and finish with provisionAllWithCardId instead of provisionAll(cardToken).
-	savedCardMap := map[string]any{"savedCardId": request.ProviderCardID, "msisdn": normalizeMsisdn(request.MSISDN)}
+	savedCardMap := map[string]any{"savedCardId": request.ProviderCardID, "msisdn": provider.NormalizeMSISDN(request.MSISDN)}
 	p.logRequest("savedCard", savedCardMap, p.logID)
 
 	state := provider.CallbackState{
@@ -504,7 +495,7 @@ func (p *PaycellProvider) Create3DPaymentWithSavedCard(ctx context.Context, requ
 // get3dSessionWithCardId requests a 3D session using a saved cardId. Unlike getThreeDSession it
 // sends cardId and intentionally omits cardToken (Paycell requirement for saved-card payments).
 func (p *PaycellProvider) get3dSessionWithCardId(ctx context.Context, request provider.SavedCardPaymentRequest) (*PaycellGetThreeDSessionResponse, error) {
-	msisdn := normalizeMsisdn(request.MSISDN)
+	msisdn := provider.NormalizeMSISDN(request.MSISDN)
 	installment := request.InstallmentCount
 	if installment <= 0 {
 		installment = 1
@@ -559,7 +550,7 @@ func (p *PaycellProvider) buildCardIdProvisionRequest(request provider.SavedCard
 		"currency":          request.Currency,
 		"installmentCount":  installment,
 		"merchantCode":      p.merchantID,
-		"msisdn":            normalizeMsisdn(request.MSISDN),
+		"msisdn":            provider.NormalizeMSISDN(request.MSISDN),
 		"paymentType":       "SALE",
 		"paymentMethodType": "CREDIT_CARD",
 		"referenceNumber":   p.generateReferenceNumber(),
@@ -617,6 +608,7 @@ func (p *PaycellProvider) provisionAllWithCardId(ctx context.Context, request pr
 		Currency:         request.Currency,
 		Message:          paycellResp.ResponseHeader.ResponseDescription,
 		ErrorCode:        paycellResp.ResponseHeader.ResponseCode,
+		ResultCode:       resultCode(paycellResp.ResponseHeader.ResponseCode),
 		SystemTime:       &now,
 		ProviderResponse: paycellResp,
 	}, nil

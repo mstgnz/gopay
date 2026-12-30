@@ -18,7 +18,9 @@ type Response struct {
 	Error   string `json:"error,omitempty"`
 	// ErrorCode is a machine-readable error class; only routes that document it set it.
 	ErrorCode string `json:"errorCode,omitempty"`
-	Data      any    `json:"data,omitempty"`
+	// ResultCode is the provider contract's word for the reason, set where ErrorCode names one of them.
+	ResultCode string `json:"resultCode,omitempty"`
+	Data       any    `json:"data,omitempty"`
 }
 
 // Success writes a successful response with data
@@ -50,11 +52,17 @@ func Error(w http.ResponseWriter, statusCode int, message string, err error) {
 
 // ErrorWithCode writes an error response carrying errorCode; an empty code writes no errorCode key.
 func ErrorWithCode(w http.ResponseWriter, statusCode int, message, code string, err error) {
+	ErrorWithCodes(w, statusCode, message, code, "", err)
+}
+
+// ErrorWithCodes is ErrorWithCode with a resultCode; an empty one writes no resultCode key.
+func ErrorWithCodes(w http.ResponseWriter, statusCode int, message, code, resultCode string, err error) {
 	resp := Response{
-		Code:      statusCode,
-		Success:   false,
-		Message:   message,
-		ErrorCode: code,
+		Code:       statusCode,
+		Success:    false,
+		Message:    message,
+		ErrorCode:  code,
+		ResultCode: resultCode,
 	}
 
 	if err != nil {

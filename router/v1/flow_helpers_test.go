@@ -170,14 +170,15 @@ func deleteTenant(t testing.TB, id int) {
 
 // answer is a decoded API response.
 type answer struct {
-	Status    int
-	Success   bool            `json:"success"`
-	Message   string          `json:"message"`
-	Error     string          `json:"error"`
-	ErrorCode string          `json:"errorCode"`
-	Data      json.RawMessage `json:"data"`
-	Body      string
-	Header    http.Header
+	Status     int
+	Success    bool            `json:"success"`
+	Message    string          `json:"message"`
+	Error      string          `json:"error"`
+	ErrorCode  string          `json:"errorCode"`
+	ResultCode string          `json:"resultCode"`
+	Data       json.RawMessage `json:"data"`
+	Body       string
+	Header     http.Header
 }
 
 func (a answer) into(t testing.TB, dst any) {
@@ -408,6 +409,7 @@ func (b fakeBank) start3D(ctx context.Context, state provider.CallbackState) (*p
 		l.payments[resp.PaymentID].callback = "/v1/callback/" + flowProvider + "?state=" + token
 	})
 	resp.HTML = "<form>3D</form>"
+	resp.Status = provider.StatusSuccessful // as Paycell answers a session it opened; GoPay must say pending
 	return resp, nil
 }
 

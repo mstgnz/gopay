@@ -136,20 +136,23 @@ curl -X GET "http://localhost:9999/v1/payments/nkolay/{paymentID}?environment=pr
 
 | PaymentList | GoPay `status` |
 | --- | --- |
-| sale `SUCCESS` | `successful` (`cancelled` / `refunded` when a successful CANCEL / REFUND row follows) |
+| sale `SUCCESS` | `successful`; `cancelled` when a successful CANCEL row follows |
+| sale `SUCCESS` with refunds GoPay made | `successful` with `refundedAmount`; `refunded` once they cover the whole sale |
+| sale `SUCCESS` with a successful REFUND row, but no refund on GoPay's record | `refunded` |
 | the sale's own row turned into `CANCEL` `SUCCESS` (how a cancel is listed) | `cancelled` |
 | sale `ERROR` | `failed` |
 | sale `NEW`, started 45 min ago or less | `pending` |
-| sale `NEW`, started more than 45 min ago | `failed` |
+| sale `NEW`, started more than 45 min ago | `failed`, `resultCode: SESSION_EXPIRED` |
 | no record (`CORE0305`) for a `gopay_...` id whose 3D start Nkolay rejected | `failed`, with the start's `errorCode` and message |
 | any other no record (a failed `CANCEL` row alone included), or Nkolay error | HTTP 500, never a guessed status |
 
 `amount` is the sale row's `TRANSACTION_AMOUNT`, the amount GoPay sent, for any installment count.
-`AUTHORIZATION_AMOUNT`, what the card paid with Nkolay's commission, is not reported. The field is left out
-when no sale row is listed (a cancelled sale) or its amount cannot be read.
+`AUTHORIZATION_AMOUNT`, what the card paid with Nkolay's commission, is not reported; the payment start answers the
+amount GoPay sent too. When no sale row is listed (a cancelled sale) or its amount cannot be read, `amount` comes from
+GoPay's own record of the payment, and is left out only when there is none. `currency` is always `TRY`.
 
-A `gopay_...` id means Nkolay returned no `REFERENCE_CODE` because it refused the 3D start, so no bank
-page was shown and nothing can be charged. The `failed` answer needs both Nkolay's refusal (logged on the
+A `gopay_...` id means Nkolay returned no `REFERENCE_CODE`. For a 3D start it refused the start, so no bank
+page was shown and nothing can be charged; without 3D the outcome is open. The `failed` answer needs both Nkolay's refusal (logged on the
 `/payment/3d` row) and PaymentList's `CORE0305`; a sale row in PaymentList always wins.
 
 ### 4. Refund Payment
@@ -193,10 +196,11 @@ paynkolay.com.tr/entegrasyon/09-cancel-refund-payment.php. `paymentId` is the Nk
 | Outcome | GoPay answer |
 | --- | --- |
 | Nkolay `responseCode` 2 | HTTP 200, `success: true`, `status` `cancelled` / `refunded` |
-| another `responseCode` | HTTP 200, `success: false`, `status: failed`, `errorCode` from Nkolay's `ERROR_CODE` (else the code) |
+| another `responseCode` | HTTP 200, `success: false`, `status: failed`, `errorCode` from Nkolay's `ERROR_CODE` (else the code), `resultCode: DECLINED` |
+| cancel of a sale PaymentList shows as cancelled | HTTP 200, `success: true`, `status: cancelled`: nothing is sent again |
 | answer without a response code, unreadable, HTTP error, timeout | HTTP 500, error `failed to cancel payment` / `failed to refund payment`: the outcome is unknown |
 | no connection to Nkolay | HTTP 503: nothing was sent |
-| no successful sale in PaymentList, sale already cancelled, PaymentList error, `gopay_...` id | HTTP 503, error `cancel not sent` / `refund not sent`: no cancel or refund reached Nkolay |
+| no successful sale in PaymentList, refund of a cancelled sale, PaymentList error, `gopay_...` id | HTTP 503, error `cancel not sent` / `refund not sent`: no cancel or refund reached Nkolay |
 
 The request (with `sx` redacted) and Nkolay's answer are written to the operation's log row under
 `providerCancelRefundRequest` and `providerCancelRefundResponse`.
@@ -230,7 +234,7 @@ status stays `successful`. Not yet seen: a refund row with status `SUCCESS`, and
 ```json
 {
   "success": true,
-  "status": "processing",
+  "status": "pending",
   "paymentId": "nkolay_payment_123",
   "redirectUrl": "https://3dsecure.nkolay.com/auth?token=abc123",
   "html": "<form action='...' method='post'>...</form>",
@@ -247,11 +251,16 @@ status stays `successful`. Not yet seen: a refund row with status `SUCCESS`, and
   "success": false,
   "status": "failed",
   "errorCode": "INVALID_CARD",
+  "resultCode": "DECLINED",
   "message": "Invalid card number",
   "amount": 100.5,
   "currency": "TRY"
 }
 ```
+
+A payment without 3D whose answer GoPay cannot read, or whose `RESPONSE_CODE` it does not know, answers `pending` with
+`resultCode: UNKNOWN`: the card may have been charged. A 3D start answered so stays `failed`, no bank page was shown.
+When Nkolay has no record of such a sale, its status query keeps answering HTTP 500 and a person has to close it.
 
 ## Error Codes
 
@@ -319,7 +328,8 @@ https://your-gopay-domain.com/v1/webhooks/nkolay
   `AUTHORIZATION_AMOUNT`, `CURRENCY_CODE` and the secret key), and its `REFERENCE_CODE` must be the
   payment the callback URL was issued for. The `status` query parameter on the callback URL is not trusted.
 - A callback that is not signed for its payment is settled through PaymentList; if that cannot
-  answer, the result is `pending` with `errorCode: VERIFICATION_UNAVAILABLE`, never `successful`.
+  answer, the result is `pending` with `errorCode: VERIFICATION_UNAVAILABLE` and `resultCode: UNKNOWN`, never
+  `successful`.
 
 ## Integration Testing
 

@@ -96,7 +96,7 @@ GoPay is a centralized payment gateway that standardizes multiple payment provid
        └─► [GoPay] ──POST form──► [App]
            │ URL: app.com/callback (the callbackUrl from Phase 1)
            │ Fields: success, paymentId, status, message, errorCode,
-           │         transactionId, amount, currency, sessionId
+           │         resultCode, transactionId, amount, currency, sessionId
            │
            └─► [App] shows success/failure page to user
 ```
@@ -299,6 +299,9 @@ if(($_POST['success'] ?? '') === 'true') {
     // The form passed through the payer's browser: confirm with
     // GET /v1/payments/{provider}/{paymentId} before booking the payment.
     header("Location: /payment-success?payment=" . urlencode($paymentId));
+} elseif(in_array($_POST['resultCode'] ?? '', ['PROCESSING', 'UNKNOWN'], true)) {
+    // The card may have been charged: ask for the status, do not offer a second payment
+    header("Location: /payment-pending?payment=" . urlencode($_POST['paymentId'] ?? ''));
 } else {
     $message = $_POST['message'] ?? '';
     $errorCode = $_POST['errorCode'] ?? '';
@@ -355,6 +358,40 @@ if(($_POST['success'] ?? '') === 'true') {
 - **Refunds**: Full and partial refund support
 - **Status Tracking**: Real-time payment status monitoring
 - **Cancellations**: Payment cancellation support
+
+#### One contract for every provider
+
+Every provider answers with the same keys and values, so a consumer never reads a bank's own code. Paycell, Nkolay
+and Yapı Kredi run the same test scenarios for it (`provider/providertest/contract.go`).
+
+| Answer | `success` | `status` |
+| --- | --- | --- |
+| Start, paid / refused | true / false | `successful` / `failed` |
+| 3D start accepted / refused | true / false | `pending` / `failed` |
+| Start, 3D return or status, the provider is not sure about the sale | false | `pending`, with `PROCESSING` or `UNKNOWN` |
+| Status, paid or partly refunded | true | `successful`, with `refundedAmount` when a part went back |
+| Status, cancelled / all of it refunded | false | `cancelled` / `refunded` |
+| Cancel done, also of an already cancelled payment / refused | true / false | `cancelled` / `failed` |
+| Refund done, partial or full / refused | true / false | `refunded` / `failed` |
+
+A sale that answers `failed` was not paid; only a `SESSION_EXPIRED` one can still turn to paid, when the provider
+completes it late. A status query the provider refuses is no answer about the sale: HTTP 500.
+
+`currency` is always sent, and `amount` whenever it is known. An answer that is not a success carries `resultCode`;
+`errorCode` keeps the provider's own code:
+
+| `resultCode` | Meaning |
+| --- | --- |
+| `PROCESSING` | The provider has not finished; ask for the status |
+| `UNKNOWN` | Money may have moved; ask for the status, do not count it as a refusal |
+| `USE_REFUND` / `USE_CANCEL` | Too late to cancel / too early to refund; use the other one |
+| `INSUFFICIENT_FUNDS` | The card has no sufficient limit |
+| `SESSION_EXPIRED` | The payer did not finish the 3D page in time |
+| `DECLINED` | Any other refusal |
+| `PROVIDER_UNREACHABLE` | Nothing was charged; sent at the top level of a failed payment start |
+
+Send the customer's `name`, `surname`, `email` and `phoneNumber` to every provider. GoPay does not refuse a request
+without them, but a provider may.
 
 #### Duplicate protection
 
@@ -427,7 +464,7 @@ POST /v1/webhooks/{provider}?environment=sandbox|production   # Payment status n
 **Callback Flow:**
 
 - The provider sends the payer to: `gopay.com/v1/callback/{provider}?state=<token>`
-- GoPay completes the payment and POSTs the result as a form to your `callbackUrl`: `success`, `paymentId`, `status`, `message`, `errorCode`, `transactionId`, `amount`, `currency`, `sessionId`
+- GoPay completes the payment and POSTs the result as a form to your `callbackUrl`: `success`, `paymentId`, `status`, `message`, `errorCode`, `transactionId`, `amount`, `currency`, `sessionId`, and `resultCode` when it is not a success
 - If the callback fails, the payer can get an error page and no form reaches your `callbackUrl`.
 - The form passes through the payer's browser: confirm the outcome with `GET /v1/payments/{provider}/{paymentID}` before you book the payment.
 
@@ -445,7 +482,8 @@ GET /v1/health/details       # Full health report (admin tenant)
 ## 📚 Documentation
 
 - **🌐 API Documentation**: [Interactive API Docs](http://localhost:9999/docs)
-- **📖 Provider Guides**: Individual provider documentation in `provider/*/README.md`
+- **📖 Provider Guides**: [Paycell](provider/paycell/README.md), [Nkolay](provider/nkolay/README.md),
+  [Yapı Kredi](provider/yapikredi/README.md), [iyzico](provider/iyzico/README.md); the others are in `provider/*/README.md`
 - **🎯 Postman Collections**: Available in each provider directory
 
 ## 🐳 Deployment

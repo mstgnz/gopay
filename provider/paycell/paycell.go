@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mstgnz/gopay/infra/config"
+	"github.com/mstgnz/gopay/infra/logger"
 	"github.com/mstgnz/gopay/provider"
 )
 
@@ -67,6 +68,7 @@ const (
 	responseCodeError         = "1"
 	responseCodeOrderNotFound = "2013" // status query before the order is queryable (transient)
 	responseCodeProcessing    = "3023" // transaction is still being processed (transient)
+	responseCodeNoLimit       = "4001" // the card has no limit left
 
 	// errorCodeThreeDSessionExpired is GoPay's own code, not Paycell's: the 3D page was abandoned
 	// and its callback can no longer be accepted.
@@ -505,6 +507,14 @@ func (p *PaycellProvider) GetPaymentStatus(ctx context.Context, request provider
 	}
 	inquireResp := *resp
 
+	// Any other code refuses the inquiry itself and says nothing about the sale, so it is no status.
+	header := inquireResp.ResponseHeader
+	switch header.ResponseCode {
+	case responseCodeSuccess, responseCodeOrderNotFound, responseCodeProcessing:
+	default:
+		return nil, fmt.Errorf("paycell: status inquiry of %s refused: %s - %s", request.PaymentID, header.ResponseCode, header.ResponseDescription)
+	}
+
 	// Convert to standard payment response
 	now := time.Now()
 	response := &provider.PaymentResponse{
@@ -516,48 +526,15 @@ func (p *PaycellProvider) GetPaymentStatus(ctx context.Context, request provider
 		ProviderResponse: inquireResp,
 	}
 
-	// Determine status from the provision list, not the top-level inquireResp.Status.
-	// Paycell returns inquireResp.Status empty on inquireAll, so the old switch fell through
-	// to "pending" and reported a declined SALE (e.g. 4001 "Kart Limiti yetersiz") as pending
-	// with message "Success" (the latter copied from the header, which only signals that the
-	// inquiry call itself succeeded). The authoritative payment result lives in
-	// provisionList[].responseCode.
+	// The provision list holds the payment's result; the header only says the inquiry itself worked,
+	// and inquireAll leaves the top-level status empty.
 	if response.Success {
-		if len(inquireResp.ProvisionList) > 0 {
-			// Use the most recent provision (last element) as the current state.
-			provision := inquireResp.ProvisionList[len(inquireResp.ProvisionList)-1]
-			switch provision.ResponseCode {
-			case responseCodeSuccess:
-				response.Status = provider.StatusSuccessful
-				response.Message = provision.ResponseDescription
-				if amountFloat, err := strconv.ParseFloat(provision.Amount, 64); err == nil {
-					response.Amount = amountFloat / 100 // Convert from kuruş to TRY
-				}
-			case responseCodeProcessing:
-				// 3023 — transaction is still being processed by the bank.
-				response.Status = provider.StatusPending
-				response.Message = provision.ResponseDescription
-			default:
-				// Any other provision code is a decline/failure (4001 insufficient limit, etc.).
-				response.Status = provider.StatusFailed
-				response.Message = provision.ResponseDescription
-				response.ErrorCode = provision.ResponseCode
-			}
-		} else {
-			// Inquiry succeeded but no provision exists yet — still in progress.
-			response.Status = provider.StatusPending
-			response.Message = inquireResp.ResponseHeader.ResponseDescription
-		}
+		response.Message = inquireResp.ResponseHeader.ResponseDescription
+		p.applyProvisions(inquireResp.ProvisionList, response)
 	} else {
-		// Header-level non-success. 2013 (order not queryable yet) and 3023 (processing) are
-		// transient: the order may not be queryable immediately after provisioning, so keep it
-		// pending instead of prematurely marking a real payment failed.
-		switch inquireResp.ResponseHeader.ResponseCode {
-		case responseCodeOrderNotFound, responseCodeProcessing:
-			response.Status = provider.StatusPending
-		default:
-			response.Status = provider.StatusFailed
-		}
+		// 2013 (order not queryable yet) and 3023 (processing) are transient: the order may not be
+		// queryable immediately after provisioning.
+		response.Status, response.ResultCode = provider.StatusPending, provider.ResultProcessing
 		response.Message = inquireResp.ResponseHeader.ResponseDescription
 		response.ErrorCode = inquireResp.ResponseHeader.ResponseCode
 	}
@@ -571,6 +548,78 @@ func (p *PaycellProvider) GetPaymentStatus(ctx context.Context, request provider
 	response.Success = response.Status == provider.StatusSuccessful
 
 	return response, nil
+}
+
+// resultCodes are the answers with a meaning of their own; the shared contract names the rest.
+var resultCodes = map[string]provider.ResultCode{
+	responseCodeProcessing:        provider.ResultProcessing,
+	responseCodeReverseAfterRecon: provider.ResultUseRefund,
+	responseCodeNoLimit:           provider.ResultInsufficientFunds,
+}
+
+func resultCode(code string) provider.ResultCode {
+	if provisionTimeoutCodes[code] {
+		return provider.ResultUnknown
+	}
+	return resultCodes[code]
+}
+
+// applyProvisions reads the payment out of its provision list. The sale row is the payment; a
+// reverse or a refund changes it only when it succeeded. RefundedAmount is what the refunds returned,
+// and the shared contract decides whether that is all of it.
+func (p *PaycellProvider) applyProvisions(list []PaycellProvisionListItem, response *provider.PaymentResponse) {
+	var sale, reverse *PaycellProvisionListItem
+	var refunded int64
+	unreadable := false
+	for i := range list {
+		row := &list[i]
+		switch row.ProvisionType {
+		case "REVERSE":
+			if row.ResponseCode == responseCodeSuccess {
+				reverse = row
+			}
+		case "REFUND":
+			if row.ResponseCode != responseCodeSuccess {
+				continue
+			}
+			kurus, err := strconv.ParseInt(row.Amount, 10, 64)
+			if err != nil {
+				unreadable = true
+				logger.Warn("paycell: refund amount cannot be read", logger.LogContext{
+					Provider: "paycell",
+					Fields:   map[string]any{"payment_id": response.PaymentID, "amount": row.Amount},
+				})
+				continue
+			}
+			refunded += kurus
+		default:
+			sale = row
+		}
+	}
+
+	if sale != nil {
+		response.Message = sale.ResponseDescription
+		if kurus, err := strconv.ParseFloat(sale.Amount, 64); err == nil && sale.ResponseCode == responseCodeSuccess {
+			response.Amount = kurus / 100
+		}
+	}
+	switch {
+	case reverse != nil:
+		response.Status, response.Message = provider.StatusCancelled, reverse.ResponseDescription
+	case unreadable:
+		response.Status = provider.StatusRefunded // money went back, but not how much
+	case refunded > 0:
+		response.Status, response.RefundedAmount = provider.StatusSuccessful, float64(refunded)/100
+	case sale == nil:
+		response.Status = provider.StatusPending // no provision yet
+	case sale.ResponseCode == responseCodeSuccess:
+		response.Status = provider.StatusSuccessful
+	case sale.ResponseCode == responseCodeProcessing:
+		response.Status, response.ResultCode = provider.StatusPending, provider.ResultProcessing
+	default:
+		response.Status, response.ErrorCode = provider.StatusFailed, sale.ResponseCode
+		response.ResultCode = resultCode(sale.ResponseCode)
+	}
 }
 
 // inquireAll asks Paycell for the provision referenceNumber and everything done to it since, logged
@@ -765,6 +814,7 @@ func (p *PaycellProvider) statusWithoutProvision(ctx context.Context, paymentID 
 				Currency:   "TRY",
 				Message:    "3D session expired",
 				ErrorCode:  errorCodeThreeDSessionExpired,
+				ResultCode: provider.ResultSessionExpired,
 				SystemTime: &now,
 			}, nil
 		}
@@ -865,33 +915,20 @@ func (p *PaycellProvider) CancelPayment(ctx context.Context, request provider.Ca
 		return nil, fmt.Errorf("failed to unmarshal reverse response: %w. Response body: %s", err, resp.RawBody)
 	}
 
-	success := reverseResp.ResponseHeader.ResponseCode == "0"
-	var status provider.PaymentStatus
-	if success {
-		status = provider.StatusSuccessful
-	} else {
-		status = provider.StatusFailed
-	}
-	// Convert to standard payment response
 	now := time.Now()
 	response := &provider.PaymentResponse{
-		Success:          success,
 		PaymentID:        request.PaymentID,
 		TransactionID:    reverseResp.ResponseHeader.TransactionID,
 		SystemTime:       &now,
 		Currency:         "TRY",
-		Status:           status,
+		Message:          reverseResp.ResponseHeader.ResponseDescription,
 		ProviderResponse: reverseResp,
 	}
-
-	// Set status and message based on reverse result
-	if reverseResp.ResponseHeader.ResponseCode == "0" {
-		response.Status = provider.StatusCancelled
-		response.Message = reverseResp.ResponseHeader.ResponseDescription
-	} else {
-		response.Status = provider.StatusFailed
-		response.Message = reverseResp.ResponseHeader.ResponseDescription
-		response.ErrorCode = reverseResp.ResponseHeader.ResponseCode
+	switch code := reverseResp.ResponseHeader.ResponseCode; code {
+	case responseCodeSuccess, responseCodeAlreadyReversed: // reversed now, or by an earlier cancel
+		response.Success, response.Status = true, provider.StatusCancelled
+	default:
+		response.Status, response.ErrorCode, response.ResultCode = provider.StatusFailed, code, resultCode(code)
 	}
 
 	return response, nil
@@ -991,6 +1028,7 @@ func (p *PaycellProvider) RefundPayment(ctx context.Context, request provider.Re
 		response.Success = false
 		response.Status = "failed"
 		response.ErrorCode = refundResp.ResponseHeader.ResponseCode
+		response.ResultCode = resultCode(refundResp.ResponseHeader.ResponseCode)
 	}
 
 	return response, nil
@@ -1140,10 +1178,7 @@ func (p *PaycellProvider) validatePaymentRequest(request provider.PaymentRequest
 		return errors.New("customer phone number is required")
 	}
 
-	// Validate phone number format for Paycell (should be 10 digits without country code)
-	phoneNumber := strings.TrimPrefix(request.Customer.PhoneNumber, "+90")
-	phoneNumber = strings.TrimPrefix(phoneNumber, "90")
-	if len(phoneNumber) != 10 {
+	if len(provider.NormalizeMSISDN(request.Customer.PhoneNumber)) != 10 {
 		return errors.New("phone number must be 10 digits")
 	}
 
@@ -1168,6 +1203,7 @@ func (p *PaycellProvider) validatePaymentRequest(request provider.PaymentRequest
 
 // processPayment handles the main payment processing logic
 func (p *PaycellProvider) processPayment(ctx context.Context, request provider.PaymentRequest, is3D bool) (*provider.PaymentResponse, error) {
+	request.Customer.PhoneNumber = provider.NormalizeMSISDN(request.Customer.PhoneNumber)
 	p.phoneNumber = request.Customer.PhoneNumber
 	// Step 1: Get card token from getCardTokenSecure service
 	cardToken, err := p.getCardTokenSecure(ctx, request)
@@ -1364,6 +1400,7 @@ func (p *PaycellProvider) provisionAll(ctx context.Context, request provider.Pay
 		Currency:         request.Currency,
 		Message:          paycellResp.ResponseHeader.ResponseDescription,
 		ErrorCode:        paycellResp.ResponseHeader.ResponseCode,
+		ResultCode:       resultCode(paycellResp.ResponseHeader.ResponseCode),
 		SystemTime:       &now,
 		ProviderResponse: paycellResp,
 	}, nil
@@ -1428,10 +1465,6 @@ func (p *PaycellProvider) getThreeDSession(ctx context.Context, request provider
 	transactionID := p.generateTransactionID()
 	transactionDateTime := p.generateTransactionDateTime()
 
-	// Clean phone number (remove country code)
-	msisdn := strings.TrimPrefix(request.Customer.PhoneNumber, "+90")
-	msisdn = strings.TrimPrefix(msisdn, "90")
-
 	paycellReq := PaycellGetThreeDSessionRequest{
 		RequestHeader: PaycellRequestHeader{
 			ApplicationName:     p.username,
@@ -1441,7 +1474,7 @@ func (p *PaycellProvider) getThreeDSession(ctx context.Context, request provider
 			TransactionID:       transactionID,
 		},
 		MerchantCode:     p.merchantID,
-		Msisdn:           msisdn,
+		Msisdn:           request.Customer.PhoneNumber,
 		Amount:           fmt.Sprintf("%.0f", request.Amount*100), // Convert to kuruş
 		InstallmentCount: request.InstallmentCount,
 		CardToken:        cardToken,

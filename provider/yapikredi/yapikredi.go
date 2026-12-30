@@ -30,7 +30,9 @@ const (
 	httpTimeout = 60 * time.Second
 
 	posnetCurrencyTL = "TL"
+	defaultCurrency  = "TRY" // GoPay's name for posnetCurrencyTL, the only enabled currency
 
+	approvedNo      = "0"
 	approvedYes     = "1"
 	approvedAlready = "2" // the same order was approved before
 	mdStatusOK      = "1"
@@ -61,6 +63,16 @@ const (
 	errCodeNotCancellable = "NOT_CANCELLABLE"
 	errCodeNotRefundable  = "NOT_REFUNDABLE"
 )
+
+// resultCodes are the error codes with a meaning of their own; the shared contract names the rest.
+var resultCodes = map[string]provider.ResultCode{
+	"0051":                provider.ResultInsufficientFunds,
+	"0211":                provider.ResultUseRefund,
+	"0411":                provider.ResultUseCancel,
+	errCodeSessionExpired: provider.ResultSessionExpired,
+	errCodeUnverified:     provider.ResultUnknown,
+	errCodeDuplicateOrder: provider.ResultUnknown,
+}
 
 var (
 	paymentIDPattern       = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
@@ -214,6 +226,7 @@ func (p *YapiKrediProvider) CreatePayment(ctx context.Context, request provider.
 			Fields:   map[string]any{"order_id": orderID, "error": err.Error()},
 		})
 		out.Status, out.ErrorCode = provider.StatusPending, errCodeUnverified
+		out.ResultCode = resultCodes[errCodeUnverified]
 		out.Message = "Sale result unknown, query the payment status"
 		return out, nil
 	}
@@ -230,9 +243,17 @@ func (p *YapiKrediProvider) CreatePayment(ctx context.Context, request provider.
 			Fields:   map[string]any{"order_id": orderID, "resp_code": resp.RespCode},
 		})
 		out.Status, out.ErrorCode, out.Message = provider.StatusPending, errCodeDuplicateOrder, resp.RespText
-	default:
+	case approvedNo:
 		out.Status, out.ErrorCode, out.Message = provider.StatusFailed, resp.RespCode, failureText(resp.RespText, "Payment failed")
+	default:
+		logger.Warn("Yapı Kredi sale answer has no verdict", logger.LogContext{
+			Provider: providerName,
+			Fields:   map[string]any{"order_id": orderID, "approved": resp.Approved, "resp_code": resp.RespCode},
+		})
+		out.Status, out.ErrorCode = provider.StatusPending, errCodeUnverified
+		out.Message = "Sale result unknown, query the payment status"
 	}
+	out.ResultCode = resultCodes[out.ErrorCode]
 	out.ProviderResponse = resultFields(resp)
 	return out, nil
 }
@@ -246,10 +267,12 @@ func (p *YapiKrediProvider) GetPaymentStatus(ctx context.Context, request provid
 
 	out := &provider.PaymentResponse{
 		PaymentID:  request.PaymentID,
+		Currency:   defaultCurrency,
 		SystemTime: timePtr(p.now()),
 	}
 	if view.found {
 		out.Status = view.status
+		out.Amount, out.RefundedAmount = view.money(request.PaymentID)
 		out.TransactionID = view.saleHostLogKey
 		out.Success = view.status == provider.StatusSuccessful
 		out.Message = "Payment status: " + string(view.status)
@@ -260,7 +283,12 @@ func (p *YapiKrediProvider) GetPaymentStatus(ctx context.Context, request provid
 	if !view.is3D {
 		return nil, fmt.Errorf("yapikredi: the bank has no record of %s", request.PaymentID)
 	}
-	return p.statusWithoutRecord(ctx, request.PaymentID, out)
+	out, err = p.statusWithoutRecord(ctx, request.PaymentID, out)
+	if err != nil {
+		return nil, err
+	}
+	out.ResultCode = resultCodes[out.ErrorCode]
+	return out, nil
 }
 
 // statusWithoutRecord answers a 3D payment the bank has no record of, from GoPay's callback phase.
@@ -358,6 +386,7 @@ func (p *YapiKrediProvider) CancelPayment(ctx context.Context, request provider.
 	}
 	// 0211: the day is closed, a refund is needed. The sale still stands.
 	out.ErrorCode, out.Message = resp.RespCode, failureText(resp.RespText, "Cancel failed")
+	out.ResultCode = resultCodes[resp.RespCode]
 	out.Declined = definiteRefusals[resp.RespCode]
 	return out, nil
 }
@@ -407,6 +436,7 @@ func (p *YapiKrediProvider) RefundPayment(ctx context.Context, request provider.
 	}
 	// 0411: the sale is not settled yet, a same-day cancel is needed.
 	out.Status, out.ErrorCode, out.Message = "failed", resp.RespCode, failureText(resp.RespText, "Refund failed")
+	out.ResultCode = resultCodes[resp.RespCode]
 	out.Declined = definiteRefusals[resp.RespCode]
 	return out, nil
 }
@@ -628,6 +658,52 @@ func statusFromTransactions(paymentID string, txns []agreementTxn) (provider.Pay
 	default:
 		return provider.StatusPending, saleKey
 	}
+}
+
+// money reads the sale amount and what was returned of it. A value GoPay cannot read for certain is
+// logged and left 0, so the answer does not carry it.
+func (v *agreementView) money(paymentID string) (sale, refunded float64) {
+	var saleRow, turnedRow *agreementTxn
+	var returned int64
+	readable := v.status != provider.StatusPending // an unread row may be a refund
+	for i := range v.txns {
+		t := &v.txns[i]
+		switch strings.ToLower(t.State) {
+		case "sale", "capture":
+			if saleRow == nil || (saleRow.status() != txnStatusOK && t.status() == txnStatusOK) {
+				saleRow = t
+			}
+		case "sale_reverse", "capture_reverse":
+			turnedRow = t
+		case "return":
+			if t.status() != txnStatusOK {
+				continue
+			}
+			k, err := agreementKurus(t.Amount)
+			readable = readable && err == nil
+			returned += k
+		case "return_reverse":
+			readable = false
+		}
+	}
+	if saleRow == nil {
+		saleRow = turnedRow // a cancel turns the sale's own row
+	}
+	if saleRow != nil {
+		if k, err := agreementKurus(saleRow.Amount); err == nil {
+			sale = float64(k) / 100
+		}
+	}
+	if readable {
+		refunded = float64(returned) / 100
+	}
+	if sale == 0 || !readable {
+		logger.Warn("Yapı Kredi agreement amounts could not be read", logger.LogContext{
+			Provider: providerName,
+			Fields:   map[string]any{"payment_id": paymentID, "sale_read": sale > 0, "refunds_read": readable},
+		})
+	}
+	return sale, refunded
 }
 
 // transactionsForResponse returns the agreement rows without card data.

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -92,22 +93,65 @@ func TestHostedOperationErrorStatuses(t *testing.T) {
 // A second start of the same payment sent nothing and may follow one that charged.
 func TestPaymentStartErrorStatuses(t *testing.T) {
 	for _, tc := range []struct {
-		err    error
-		status int
-		code   string
+		err          error
+		status       int
+		code, result string
 	}{
-		{provider.ErrPaymentStartInFlight, http.StatusConflict, provider.CodePaymentInProgress},
-		{provider.ErrProviderUnreachable, http.StatusInternalServerError, provider.CodeProviderUnreachable},
-		{errors.New("timeout"), http.StatusInternalServerError, startErrorGeneric},
+		{provider.ErrPaymentStartInFlight, http.StatusConflict, provider.CodePaymentInProgress, ""},
+		{provider.ErrProviderUnreachable, http.StatusInternalServerError, provider.CodeProviderUnreachable, "PROVIDER_UNREACHABLE"},
+		{errors.New("timeout"), http.StatusInternalServerError, startErrorGeneric, ""},
 	} {
 		err := fmt.Errorf("start: %w", tc.err)
-		if status, code := paymentStartErrorStatus(err), paymentStartErrorCode(err); status != tc.status || code != tc.code {
-			t.Errorf("%v: %d %s, want %d %s", tc.err, status, code, tc.status, tc.code)
+		for name, write := range map[string]func(http.ResponseWriter, error){
+			"card": writePaymentStartError, "saved card": (&CardHandler{}).writePayError,
+		} {
+			rr := httptest.NewRecorder()
+			write(rr, err)
+			var body map[string]any
+			if jsonErr := json.Unmarshal(rr.Body.Bytes(), &body); jsonErr != nil {
+				t.Fatal(jsonErr)
+			}
+			result, _ := body["resultCode"].(string)
+			_, sent := body["resultCode"]
+			if rr.Code != tc.status || body["errorCode"] != tc.code || result != tc.result || sent != (tc.result != "") {
+				t.Errorf("%s, %v: %d %s", name, tc.err, rr.Code, rr.Body)
+			}
 		}
 	}
-	rr := httptest.NewRecorder()
-	(&CardHandler{}).writeServiceError(rr, "Payment failed", fmt.Errorf("start: %w", provider.ErrPaymentStartInFlight))
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), provider.CodePaymentInProgress) {
-		t.Errorf("saved card: %d %s", rr.Code, rr.Body)
+	for err, want := range map[error]int{provider.ErrSavedCardNotFound: http.StatusNotFound, provider.ErrCardStorageUnsupported: http.StatusBadRequest} {
+		rr := httptest.NewRecorder()
+		if (&CardHandler{}).writePayError(rr, err); rr.Code != want {
+			t.Errorf("saved card, %v: %d, want %d", err, rr.Code, want)
+		}
+	}
+}
+
+// The payer's return carries the result code, and carries none for a paid payment.
+func TestCallbackFormResultCode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		resp *provider.PaymentResponse
+		err  error
+		want string
+	}{
+		"paid":     {resp: &provider.PaymentResponse{Success: true, Status: provider.StatusSuccessful}},
+		"declined": {resp: &provider.PaymentResponse{Status: provider.StatusFailed, ResultCode: provider.ResultDeclined}, want: "DECLINED"},
+		"error":    {resp: &provider.PaymentResponse{}, err: errors.New("bank answer not readable"), want: "UNKNOWN"},
+	} {
+		tc.resp.RedirectURL = "https://consumer.example/return"
+		mock := &MockPaymentService{Complete3DPaymentFunc: func(context.Context, string, string, map[string]string) (*provider.PaymentResponse, error) {
+			return tc.resp, tc.err
+		}}
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("provider", "paycell")
+		req := httptest.NewRequest(http.MethodPost, "/v1/callback/paycell?state=1", nil)
+		rr := httptest.NewRecorder()
+		NewPaymentHandler(mock, validator.New()).HandleCallback(rr, req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx)))
+		field := `name="resultCode"`
+		if tc.want != "" {
+			field += ` value="` + tc.want + `"`
+		}
+		if strings.Contains(rr.Body.String(), field) != (tc.want != "") {
+			t.Errorf("%s: want result code %q in %s", name, tc.want, rr.Body)
+		}
 	}
 }

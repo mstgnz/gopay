@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/mstgnz/gopay/infra/config"
@@ -23,14 +22,6 @@ type CardService struct {
 // NewCardService creates a new card service. store keeps the payments rows of saved-card payments.
 func NewCardService(logger PaymentLogger, repo *SavedCardRepository, providerConfig *config.ProviderConfig, store PaymentStore) *CardService {
 	return &CardService{logger: logger, repo: repo, providerConfig: providerConfig, recorder: paymentRecorder{store: store}}
-}
-
-// normalizeMSISDN strips the Turkish country code to the 10-digit form stored and matched everywhere.
-func normalizeMSISDN(phone string) string {
-	phone = strings.TrimSpace(phone)
-	phone = strings.TrimPrefix(phone, "+90")
-	phone = strings.TrimPrefix(phone, "90")
-	return phone
 }
 
 // getCardStorageProvider resolves the provider for a tenant and asserts the card-storage capability.
@@ -143,7 +134,7 @@ func (s *CardService) RegisterCard(ctx context.Context, environment, providerNam
 		TenantID:       tenantID,
 		ProviderID:     providerID,
 		Environment:    environment,
-		MSISDN:         normalizeMSISDN(request.MSISDN),
+		MSISDN:         NormalizeMSISDN(request.MSISDN),
 		ProviderCardID: resp.ProviderCardID,
 		MaskedCardNo:   resp.MaskedCardNo,
 		CardBrand:      resp.CardBrand,
@@ -172,7 +163,7 @@ func (s *CardService) ListSavedCards(ctx context.Context, environment, providerN
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ListByMsisdn(ctx, tenantID, providerID, environment, normalizeMSISDN(msisdn))
+	return s.repo.ListByMsisdn(ctx, tenantID, providerID, environment, NormalizeMSISDN(msisdn))
 }
 
 // DeleteSavedCard deletes a saved card from the provider wallet and soft-deletes the GoPay row.
@@ -215,7 +206,7 @@ func (s *CardService) PaySavedCard(ctx context.Context, environment, providerNam
 	if err != nil {
 		return nil, err
 	}
-	if request.MSISDN != "" && normalizeMSISDN(request.MSISDN) != card.MSISDN {
+	if request.MSISDN != "" && NormalizeMSISDN(request.MSISDN) != card.MSISDN {
 		return nil, errors.New("msisdn does not match saved card")
 	}
 	cs, err := getCardStorageProvider(tenantID, providerName, environment)
@@ -250,6 +241,9 @@ func (s *CardService) PaySavedCard(ctx context.Context, environment, providerNam
 		resp, err = cs.Create3DPaymentWithSavedCard(ctx, request)
 	} else {
 		resp, err = cs.PayWithSavedCard(ctx, request)
+	}
+	if err == nil && resp != nil {
+		applyStartContract(resp, use3D, request.Amount, request.Currency)
 	}
 	s.recorder.record(ctx, providerName, rowID, startEvent(resp, err, logID))
 	if resp != nil {

@@ -34,14 +34,30 @@ func TestPaymentFlowChargesRecordsAndRefunds(t *testing.T) {
 		t.Errorf("status %s", status.Status)
 	}
 
-	for _, amount := range []float64{30, 20} { // two partial refunds in turn are not duplicates
-		shop.pay(http.MethodPost, "/refund", map[string]any{"paymentId": paid.PaymentID, "refundAmount": amount}).want(t, http.StatusOK)
+	// Refunds in turn are not duplicates. The payment stays paid until all of it went back.
+	for _, step := range []struct {
+		amount, total float64
+		status        provider.PaymentStatus
+	}{{30, 30, provider.StatusSuccessful}, {20, 50, provider.StatusSuccessful}, {50, 100, provider.StatusRefunded}} {
+		var refund provider.RefundResponse
+		shop.pay(http.MethodPost, "/refund", map[string]any{"paymentId": paid.PaymentID, "refundAmount": step.amount}).want(t, http.StatusOK).into(t, &refund)
+		if !refund.Success || refund.Status != "refunded" || refund.RefundAmount != step.amount || refund.ResultCode != "" {
+			t.Errorf("refund of %v answered %+v", step.amount, refund)
+		}
+		if n := count(t, `SELECT count(*) FROM payments WHERE tenant_id = $1 AND provider_payment_id = $2 AND status = $3`, shop.id, paid.PaymentID, string(step.status)); n != 1 {
+			t.Errorf("after %v returned the payment is not stored as %s", step.total, step.status)
+		}
+		var now provider.PaymentResponse
+		shop.pay(http.MethodGet, "/"+paid.PaymentID, nil).want(t, http.StatusOK).into(t, &now)
+		if now.Status != step.status || now.Amount != 100 || now.RefundedAmount != step.total || now.Currency != "TRY" {
+			t.Errorf("after %v returned the status answers %+v, want %s", step.total, now, step.status)
+		}
 	}
-	if p := bank.payment(paid.PaymentID); p.refunded != 50 || p.refunds != 2 {
-		t.Errorf("the bank returned %v in %d refunds, want 50 in 2", p.refunded, p.refunds)
+	if p := bank.payment(paid.PaymentID); p.refunded != 100 || p.refunds != 3 {
+		t.Errorf("the bank returned %v in %d refunds, want 100 in 3", p.refunded, p.refunds)
 	}
-	if n := count(t, `SELECT count(*) FROM payment_operations WHERE tenant_id = $1 AND outcome = 'succeeded'`, shop.id); n != 2 {
-		t.Errorf("%d succeeded operations, want 2", n)
+	if n := count(t, `SELECT count(*) FROM payment_operations WHERE tenant_id = $1 AND outcome = 'succeeded'`, shop.id); n != 3 {
+		t.Errorf("%d succeeded operations, want 3", n)
 	}
 
 	var leaked int
@@ -55,9 +71,14 @@ func TestPaymentFlowCancels(t *testing.T) {
 	bank := shop.useFakeBank()
 	id := shop.start(40)
 
-	shop.pay(http.MethodDelete, "/"+id, map[string]any{"reason": "customer"}).want(t, http.StatusOK)
+	var cancelled provider.PaymentResponse
+	shop.pay(http.MethodDelete, "/"+id, map[string]any{"reason": "customer"}).want(t, http.StatusOK).into(t, &cancelled)
 	if !bank.payment(id).cancelled {
 		t.Error("the bank did not cancel")
+	}
+	// The bank sends no amount or currency with a cancel; the payment's own are answered.
+	if !cancelled.Success || cancelled.Status != provider.StatusCancelled || cancelled.Amount != 40 || cancelled.Currency != "TRY" || cancelled.ResultCode != "" {
+		t.Errorf("cancel answered %+v", cancelled)
 	}
 	if n := count(t, `SELECT count(*) FROM payments WHERE tenant_id = $1 AND provider_payment_id = $2 AND status = 'cancelled'`, shop.id, id); n != 1 {
 		t.Errorf("%d cancelled payments, want 1", n)
@@ -92,8 +113,10 @@ func TestARefusedRefundLeavesThePaymentOpen(t *testing.T) {
 	refund := map[string]any{"paymentId": id, "refundAmount": 10}
 
 	bank.set(func(b *bankLedger) { b.declined = true })
-	if a := shop.pay(http.MethodPost, "/refund", refund).want(t, http.StatusOK); a.Success {
-		t.Error("a refused refund answered success")
+	for name, a := range map[string]answer{"refund": shop.pay(http.MethodPost, "/refund", refund), "cancel": shop.pay(http.MethodDelete, "/"+id, nil)} {
+		if data := a.want(t, http.StatusOK).data(t); a.Success || data["status"] != "failed" || data["resultCode"] != "DECLINED" {
+			t.Errorf("a refused %s answered %s", name, a.Body)
+		}
 	}
 	bank.set(func(b *bankLedger) { b.declined = false })
 	shop.pay(http.MethodPost, "/refund", refund).want(t, http.StatusOK)
@@ -132,17 +155,17 @@ func TestPaymentStartRefusals(t *testing.T) {
 	shop.send("", http.MethodPost, "/v1/payments/paycell?environment=sandbox", startBody(unique("order"), 1, false)).want(t, http.StatusUnauthorized)
 
 	for name, tc := range map[string]struct {
-		err  error
-		code string
+		err          error
+		code, result string
 	}{
-		"unreachable": {fmt.Errorf("dial: %w", provider.ErrProviderUnreachable), "PROVIDER_UNREACHABLE"},
-		"other":       {errors.New("bank said no"), "PAYMENT_ERROR"},
+		"unreachable": {fmt.Errorf("dial: %w", provider.ErrProviderUnreachable), "PROVIDER_UNREACHABLE", "PROVIDER_UNREACHABLE"},
+		"other":       {errors.New("bank said no"), "PAYMENT_ERROR", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bank.set(func(b *bankLedger) { b.startErr = tc.err })
 			reference := unique("order")
-			if a := shop.pay(http.MethodPost, "", startBody(reference, 5, false)).want(t, http.StatusInternalServerError); a.ErrorCode != tc.code {
-				t.Errorf("errorCode %q, want %q", a.ErrorCode, tc.code)
+			if a := shop.pay(http.MethodPost, "", startBody(reference, 5, false)).want(t, http.StatusInternalServerError); a.ErrorCode != tc.code || a.ResultCode != tc.result {
+				t.Errorf("errorCode %q resultCode %q, want %q %q", a.ErrorCode, a.ResultCode, tc.code, tc.result)
 			}
 			// A failed start closes its row, so the consumer can try the same order again.
 			bank.set(func(b *bankLedger) { b.startErr = nil })
@@ -171,12 +194,15 @@ func TestThreeDFlow(t *testing.T) {
 		page           []string
 	}{
 		"approved": {"ok", "successful", []string{`name="success" value="true"`, `name="status" value="successful"`, `name="amount" value="75.00"`}},
-		"rejected": {"no", "failed", []string{`name="success" value="false"`, `name="errorCode" value="3D_REJECTED"`}},
-		"broken":   {"broken", "", []string{`name="success" value="false"`, `name="errorCode" value="500"`}},
+		"rejected": {"no", "failed", []string{`name="success" value="false"`, `name="errorCode" value="3D_REJECTED"`, `name="resultCode" value="DECLINED"`}},
+		"broken":   {"broken", "", []string{`name="success" value="false"`, `name="errorCode" value="500"`, `name="resultCode" value="UNKNOWN"`}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			id, callback := shop.start3D(bank)
 			page := shop.payerReturns(callback, url.Values{"bankResult": {tc.result}, "paymentId": {"forged"}}).want(t, http.StatusOK)
+			if name == "approved" && strings.Contains(page.Body, "resultCode") {
+				t.Error("an approved return carries a resultCode")
+			}
 			for _, want := range append(tc.page, `action="https://shop.example/return"`, `name="sessionId" value="session-`) {
 				if !strings.Contains(page.Body, want) {
 					t.Errorf("redirect page lacks %s", want)
@@ -277,6 +303,9 @@ func TestSavedCardFlow(t *testing.T) {
 	shop.pay(http.MethodPost, own+"/pay", sale(false)).want(t, http.StatusOK)
 	var started provider.PaymentResponse
 	shop.pay(http.MethodPost, own+"/pay", sale(true)).want(t, http.StatusOK).into(t, &started)
+	if started.Status != provider.StatusPending || started.Amount != 12.5 || started.Currency != "TRY" || started.ResultCode != "" {
+		t.Errorf("saved-card 3D start answered %+v", started)
+	}
 	shop.payerReturns(bank.payment(started.PaymentID).callback, url.Values{"bankResult": {"ok"}}).want(t, http.StatusOK)
 	if n := count(t, `SELECT count(*) FROM payments WHERE tenant_id = $1 AND status = 'successful' AND channel IN ('saved_card', 'saved_card_3d')`, shop.id); n != 2 {
 		t.Errorf("%d successful saved-card payments, want 2", n)
@@ -327,6 +356,10 @@ func TestSavedCardFlow(t *testing.T) {
 	shop.pay(http.MethodPost, "/cards/otp/send", otp).want(t, http.StatusInternalServerError)
 	shop.pay(http.MethodPost, "/cards/otp/validate", check).want(t, http.StatusInternalServerError)
 	shop.pay(http.MethodDelete, own, nil).want(t, http.StatusInternalServerError)
+	bank.set(func(b *bankLedger) { b.startErr = fmt.Errorf("dial: %w", provider.ErrProviderUnreachable) })
+	if a := shop.pay(http.MethodPost, own+"/pay", sale(false)).want(t, http.StatusInternalServerError); a.ErrorCode != "PROVIDER_UNREACHABLE" || a.ResultCode != "PROVIDER_UNREACHABLE" {
+		t.Errorf("an unreachable saved-card start answered %s", a.Body)
+	}
 	bank.set(func(b *bankLedger) { b.startErr = nil })
 	shop.pay(http.MethodDelete, own, nil).want(t, http.StatusOK)
 	shop.pay(http.MethodPost, own+"/pay", sale(false)).want(t, http.StatusNotFound)

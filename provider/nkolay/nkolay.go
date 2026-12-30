@@ -74,6 +74,12 @@ const (
 
 	// maxLoggedBody bounds an unreadable answer copied to the log row.
 	maxLoggedBody = 2000
+
+	// GoPay's own error codes, for answers Nkolay gives without one.
+	errCodeNoFunds         = "INSUFFICIENT_FUNDS"
+	errCodeUnknownResponse = "UNKNOWN_RESPONSE"
+	errCodeInvalidResponse = "INVALID_RESPONSE"
+	errCodeUnverified      = "VERIFICATION_UNAVAILABLE"
 )
 
 // nkolayLocation is the zone of PaymentList's DD.MM.YYYY dates. Turkey has been UTC+3 with no DST
@@ -90,6 +96,17 @@ var callbackHashFields = []string{
 // errPaymentNotListed means PaymentList holds no sale for the clientRefCode: no SALES row and no
 // successful CANCEL row standing for one.
 var errPaymentNotListed = errors.New("nkolay: payment not found in payment list")
+
+// errAlreadyCancelled means PaymentList shows the sale cancelled.
+var errAlreadyCancelled = errors.New("the payment is already cancelled")
+
+// resultCodes are the error codes below with a meaning of their own; the shared contract names the rest.
+var resultCodes = map[string]provider.ResultCode{
+	errCodeNoFunds:         provider.ResultInsufficientFunds,
+	errCodeUnknownResponse: provider.ResultUnknown,
+	errCodeInvalidResponse: provider.ResultUnknown,
+	errCodeUnverified:      provider.ResultUnknown,
+}
 
 // listError is a PaymentList answer whose RESPONSE_CODE is not "2".
 type listError struct {
@@ -405,7 +422,7 @@ func (p *NkolayProvider) Complete3DPayment(ctx context.Context, callbackState *p
 		})
 		response.Status = p.verify3DResultWithList(ctx, callbackState.PaymentID)
 		if response.Status == provider.StatusPending {
-			response.ErrorCode = "VERIFICATION_UNAVAILABLE"
+			response.ErrorCode, response.ResultCode = errCodeUnverified, resultCodes[errCodeUnverified]
 		}
 	}
 
@@ -458,18 +475,38 @@ func (p *NkolayProvider) GetPaymentStatus(ctx context.Context, request provider.
 		}
 	}
 
-	return &provider.PaymentResponse{
+	response := &provider.PaymentResponse{
 		PaymentID:     request.PaymentID,
 		TransactionID: transactionID,
 		Success:       status == provider.StatusSuccessful,
 		Status:        status,
 		Message:       "Payment status: " + string(status),
 		Amount:        listedSaleAmount(items),
+		Currency:      defaultCurrency,
 		SystemTime:    timePtr(time.Now()),
 		ProviderResponse: map[string]any{
 			"transactions": listItemsForResponse(items),
 		},
-	}, nil
+	}
+	if status == provider.StatusFailed && neverCompleted(items) {
+		response.ResultCode = provider.ResultSessionExpired
+	}
+	return response, nil
+}
+
+// neverCompleted reports a sale whose every row is still NEW: the payer left the 3D page.
+func neverCompleted(items []paymentListItem) bool {
+	started := false
+	for _, it := range items {
+		if !strings.EqualFold(it.transactionType, "sales") {
+			continue
+		}
+		if !strings.EqualFold(it.status, listStatusNew) {
+			return false
+		}
+		started = true
+	}
+	return started
 }
 
 // listedSaleAmount is the amount GoPay sent for the sale, as PaymentList records it: TRANSACTION_AMOUNT.
@@ -517,17 +554,23 @@ func (p *NkolayProvider) rejectedStartStatus(ctx context.Context, paymentID stri
 	if message == "" {
 		message = "3D payment start was rejected"
 	}
-	return &provider.PaymentResponse{
+	resp = &provider.PaymentResponse{
 		PaymentID:  paymentID,
 		Success:    false,
 		Status:     provider.StatusFailed,
 		Message:    message,
 		ErrorCode:  start.ErrorCode,
+		Currency:   defaultCurrency,
 		SystemTime: timePtr(time.Now()),
 		ProviderResponse: map[string]any{
 			"transactions": listItemsForResponse(nil),
 		},
-	}, true, nil
+	}
+	// A start that was unreadable then is settled now: Nkolay has no record of it.
+	if start.ErrorCode == errCodeNoFunds {
+		resp.ResultCode = provider.ResultInsufficientFunds
+	}
+	return resp, true, nil
 }
 
 // verify3DResultWithList settles an unsigned 3D callback from PaymentList. By the time the bank
@@ -823,6 +866,12 @@ func (p *NkolayProvider) CancelPayment(ctx context.Context, request provider.Can
 	p.logID = request.LogID
 
 	sale, err := p.saleForOperation(ctx, request.PaymentID)
+	if errors.Is(err, errAlreadyCancelled) {
+		return &provider.PaymentResponse{
+			Success: true, Status: provider.StatusCancelled, PaymentID: request.PaymentID, Currency: defaultCurrency,
+			Message: "Payment was already cancelled", SystemTime: timePtr(time.Now()),
+		}, nil
+	}
 	if err != nil {
 		return nil, provider.NotSent(fmt.Errorf("nkolay: cancel not sent: %w", err))
 	}
@@ -923,7 +972,7 @@ func (p *NkolayProvider) saleForOperation(ctx context.Context, referenceCode str
 		return listedSale{}, err
 	}
 	if status == provider.StatusCancelled {
-		return listedSale{}, errors.New("the payment is already cancelled")
+		return listedSale{}, errAlreadyCancelled
 	}
 
 	for _, it := range items {
@@ -1132,23 +1181,6 @@ func (p *NkolayProvider) processPayment(ctx context.Context, request provider.Pa
 		"ECOMM_PLATFORM":  request.Description,
 	}
 
-	if request.InstallmentCount > 0 {
-		// get installment count from nkolay
-		installmentCount, err := p.GetInstallmentCount(ctx, provider.InstallmentInquireRequest{
-			Amount: request.Amount,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to get installment count: %w", err)
-		}
-		// amount + amount * commission rate / 100, using the OTHERS bucket rate for this installment count
-		for _, installment := range installmentCount.Installments["OTHERS"] {
-			if installment.Installment == request.InstallmentCount {
-				request.Amount = request.Amount + (request.Amount * installment.Commission / 100)
-				break
-			}
-		}
-	}
-
 	// Add 3D settings
 	stateId := ""
 	if use3D {
@@ -1217,7 +1249,12 @@ func (p *NkolayProvider) processPayment(ctx context.Context, request provider.Pa
 		_ = provider.AddProviderRequestToClientRequest("nkolay", "providerRequest", reqMap, p.logID)
 	}
 
-	return p.parsePaymentResponse(responseBody, clientRefCode, request.Amount, stateId)
+	response, err := p.parsePaymentResponse(responseBody, clientRefCode, request.Amount, stateId)
+	if err != nil {
+		return nil, err
+	}
+	response.ResultCode = resultCodes[response.ErrorCode]
+	return response, nil
 }
 
 // generateSHA1Hash generates SHA1 hash and encodes it in base64 (Nkolay official format)
@@ -1350,7 +1387,7 @@ func (p *NkolayProvider) parsePaymentResponse(responseBody []byte, paymentID str
 				case 1:
 					response.ErrorCode = "INVALID_REQUEST"
 				case 3:
-					response.ErrorCode = "INSUFFICIENT_FUNDS"
+					response.ErrorCode = errCodeNoFunds
 				case 4:
 					response.ErrorCode = "INVALID_CARD"
 				case 5:
@@ -1362,7 +1399,7 @@ func (p *NkolayProvider) parsePaymentResponse(responseBody []byte, paymentID str
 				response.Success = false
 				response.Status = provider.StatusFailed
 				response.Message = "Unknown response code"
-				response.ErrorCode = "UNKNOWN_RESPONSE"
+				response.ErrorCode = errCodeUnknownResponse
 			}
 		} else {
 			// No response code found, check for other indicators
@@ -1374,7 +1411,7 @@ func (p *NkolayProvider) parsePaymentResponse(responseBody []byte, paymentID str
 				response.Success = false
 				response.Status = provider.StatusFailed
 				response.Message = "Invalid response format"
-				response.ErrorCode = "INVALID_RESPONSE"
+				response.ErrorCode = errCodeInvalidResponse
 			}
 		}
 
@@ -1400,7 +1437,7 @@ func (p *NkolayProvider) parsePaymentResponse(responseBody []byte, paymentID str
 
 		// Extract error details
 		if strings.Contains(responseStr, "INSUFFICIENT") {
-			response.ErrorCode = "INSUFFICIENT_FUNDS"
+			response.ErrorCode = errCodeNoFunds
 		} else if strings.Contains(responseStr, "INVALID") {
 			response.ErrorCode = "INVALID_CARD"
 		} else {
@@ -1411,7 +1448,7 @@ func (p *NkolayProvider) parsePaymentResponse(responseBody []byte, paymentID str
 		response.Success = false
 		response.Status = provider.StatusFailed
 		response.Message = "Unknown response from Nkolay"
-		response.ErrorCode = "UNKNOWN_RESPONSE"
+		response.ErrorCode = errCodeUnknownResponse
 	}
 
 	return response, nil

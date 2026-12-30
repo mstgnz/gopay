@@ -192,6 +192,7 @@ info:
       "sessionId": ""
     }
     ```
+    A result that is not a success also carries `resultCode`.
 
     ## Contact
     - **Developer**: Mesut GENEZ
@@ -361,12 +362,40 @@ components:
           type: string
           description: Machine-readable error class. Only the routes that document it send it.
           example: "PROVIDER_UNREACHABLE"
+        resultCode:
+          type: string
+          enum: [PROVIDER_UNREACHABLE]
+          description: Sent beside `errorCode` when a payment start could not reach the provider.
+          example: "PROVIDER_UNREACHABLE"
 
     # Payment Related Schemas
     PaymentStatus:
       type: string
       enum: [pending, processing, successful, failed, cancelled, refunded]
-      description: Current payment status
+      description: |
+        The same words for every provider:
+        - `pending`: not paid yet. Every accepted 3D start answers this, and so does a sale whose outcome the
+          provider is not sure about, with `resultCode` `PROCESSING` or `UNKNOWN`.
+        - `successful`: paid. A partly refunded payment stays `successful` and carries `refundedAmount`.
+        - `cancelled`: the sale was cancelled.
+        - `refunded`: the whole amount was refunded.
+        - `failed`: not paid. Final for a sale, unless `resultCode` is `SESSION_EXPIRED` and the provider completes it late. In a cancel or refund answer: that cancel or refund was refused, the payment did not change.
+
+    ResultCode:
+      type: string
+      enum: [PROCESSING, UNKNOWN, USE_REFUND, USE_CANCEL, INSUFFICIENT_FUNDS, SESSION_EXPIRED, DECLINED, PROVIDER_UNREACHABLE]
+      description: |
+        Why the answer is not a success, in the same words for every provider. Absent on a success and on a
+        `cancelled` or `refunded` payment. `errorCode` keeps the provider's own code.
+        - `PROCESSING`: the provider has not finished. Ask for the status; do not start again.
+        - `UNKNOWN`: the outcome is not known, money may have moved. Ask for the status.
+        - `USE_REFUND`: too late to cancel, use refund.
+        - `USE_CANCEL`: too early to refund, use cancel.
+        - `INSUFFICIENT_FUNDS`: the card has no sufficient limit.
+        - `SESSION_EXPIRED`: the payer did not finish the 3D page in time.
+        - `DECLINED`: any other refusal.
+        - `PROVIDER_UNREACHABLE`: the provider could not be reached and nothing was charged.
+      example: "DECLINED"
 
     Address:
       type: object
@@ -389,7 +418,10 @@ components:
 
     Customer:
       type: object
-      required: [name, surname, email]
+      required: [name, surname, email, phoneNumber]
+      description: |
+        Send the name, surname, e-mail and phone number to every provider. GoPay does not refuse a request
+        without them, but a provider may.
       properties:
         id:
           type: string
@@ -580,6 +612,8 @@ components:
           type: string
           example: "5007"
           description: Provider specific error code
+        resultCode:
+          $ref: '#/components/schemas/ResultCode'
         transactionId:
           type: string
           example: "txn123"
@@ -592,11 +626,16 @@ components:
           type: number
           format: float
           example: 100.50
-          description: Payment amount
+          description: Amount of the sale, also in a cancel answer. Left out when it is not known.
         currency:
           type: string
           example: "TRY"
           description: Payment currency
+        refundedAmount:
+          type: number
+          format: float
+          example: 40.00
+          description: Total refunded so far. Only in a status answer, and only when something was refunded.
         redirectUrl:
           type: string
           format: uri
@@ -670,13 +709,14 @@ components:
           description: Original payment ID
         status:
           type: string
-          example: "success"
-          description: Refund status
+          enum: [refunded, failed]
+          example: "refunded"
+          description: Result of this refund, partial or full. The payment's own status comes from the status endpoint.
         refundAmount:
           type: number
           format: float
           example: 50.00
-          description: Refunded amount
+          description: Amount of this refund
         message:
           type: string
           example: "Refund successful"
@@ -685,6 +725,8 @@ components:
           type: string
           example: ""
           description: Error code if failed
+        resultCode:
+          $ref: '#/components/schemas/ResultCode'
         systemTime:
           type: string
           format: date-time
@@ -1349,7 +1391,7 @@ paths:
         '500':
           description: |
             The payment could not be started. `errorCode` says whether the provider was reached:
-            - `PROVIDER_UNREACHABLE`: a call could not connect to the provider before the charging call was sent, so nothing was charged and a new attempt is safe.
+            - `PROVIDER_UNREACHABLE`: a call could not connect to the provider before the charging call was sent, so nothing was charged and a new attempt is safe. `resultCode` has the same value.
             - `PAYMENT_ERROR`: any other failure. It says nothing about the outcome; a non-3D payment may still have been charged.
           content:
             application/json:
@@ -1705,7 +1747,13 @@ paths:
         '409':
           description: "`errorCode` `PAYMENT_IN_PROGRESS`: another start with the same `conversationId` is waiting for its provider. This request sent nothing, but the earlier one may still charge."
         '500':
-          description: Internal server error
+          description: |
+            The payment could not be started, with the same `errorCode` and `resultCode` as `POST /v1/payments/{provider}`:
+            `PROVIDER_UNREACHABLE` means nothing was charged, `PAYMENT_ERROR` says nothing about the outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # Hosted checkout and marketplace: optional capabilities (iyzico today). The full contract,
   # including every field and outcome, is provider/iyzico/README.md. Amounts are decimal strings.
@@ -1928,7 +1976,7 @@ paths:
         '401':
           description: Unauthorized - Invalid JWT token
         '500':
-          description: Internal server error
+          description: The status is not known, for example because the provider refused the inquiry. It says nothing about the payment; ask again.
     
     delete:
       summary: Cancel payment with specific provider
@@ -1968,7 +2016,7 @@ paths:
               $ref: '#/components/schemas/CancelRequest'
       responses:
         '200':
-          description: Payment cancelled successfully
+          description: The provider answered. `success` true and `status` `cancelled`, also when the payment was cancelled before; or `success` false, `status` `failed` and a `resultCode`.
           content:
             application/json:
               schema:
@@ -2024,7 +2072,7 @@ paths:
               $ref: '#/components/schemas/RefundRequest'
       responses:
         '200':
-          description: Refund processed successfully
+          description: The provider answered. `success` true and `status` `refunded`; or `success` false, `status` `failed` and a `resultCode`.
           content:
             application/json:
               schema:

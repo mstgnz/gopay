@@ -6,20 +6,6 @@ import (
 	"github.com/mstgnz/gopay/provider"
 )
 
-func TestNormalizeMsisdn(t *testing.T) {
-	cases := map[string]string{
-		"+905551234567": "5551234567",
-		"905551234567":  "5551234567",
-		"5551234567":    "5551234567",
-		" 5551234567 ":  "5551234567",
-	}
-	for in, want := range cases {
-		if got := normalizeMsisdn(in); got != want {
-			t.Errorf("normalizeMsisdn(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // TestBuildCardIdProvisionRequest_NoToken is the load-bearing invariant for saved-card payments:
 // the provision body must carry cardId and must NOT carry cardToken.
 func TestBuildCardIdProvisionRequest_NoToken(t *testing.T) {

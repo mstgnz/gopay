@@ -74,8 +74,22 @@ func TestOperationStoreAllowsOneOpenOperation(t *testing.T) {
 	if err := store.CloseOperation(ctx, second, OutcomeSucceeded); err != nil {
 		t.Fatal(err)
 	}
-	if total, err := store.SucceededRefundTotal(ctx, row); err != nil || total != 10 {
-		t.Errorf("refund total %v, %v; want 10", total, err)
+	if total, err := store.SucceededRefundTotal(ctx, row); err != nil || total != (RefundTotal{Amount: 10}) {
+		t.Errorf("refund total %+v, %v; want 10", total, err)
+	}
+
+	whole, err := store.OpenOperation(ctx, row, OperationRefund, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total, err := store.SucceededRefundTotal(ctx, row); err != nil || total.Whole {
+		t.Errorf("an open whole refund counts as done: %+v, %v", total, err)
+	}
+	if err := store.CloseOperation(ctx, whole, OutcomeSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if total, err := store.SucceededRefundTotal(ctx, row); err != nil || total != (RefundTotal{Amount: 10, Whole: true}) {
+		t.Errorf("refund total %+v, %v; want 10 and whole", total, err)
 	}
 }
 
@@ -107,8 +121,8 @@ func TestOperationStoreKeepsTheMinorUnitsSent(t *testing.T) {
 	if err := store.CloseOperation(ctx, id, OutcomeSucceeded); err != nil {
 		t.Fatal(err)
 	}
-	if total, err := store.SucceededRefundTotal(ctx, row); err != nil || MinorUnits(total) != MinorUnits(amount) {
-		t.Errorf("stored %v (%d kuruş), sent %d kuruş; %v", total, MinorUnits(total), MinorUnits(amount), err)
+	if total, err := store.SucceededRefundTotal(ctx, row); err != nil || MinorUnits(total.Amount) != MinorUnits(amount) {
+		t.Errorf("stored %v (%d kuruş), sent %d kuruş; %v", total, MinorUnits(total.Amount), MinorUnits(amount), err)
 	}
 }
 
@@ -153,8 +167,8 @@ func TestOperationStoreGuardsByReference(t *testing.T) {
 	if err := store.CloseOperation(ctx, id, OutcomeSucceeded); err != nil {
 		t.Fatal(err)
 	}
-	if total, err := store.SucceededRefundTotal(ctx, target); err != nil || total != 3 {
-		t.Errorf("refund total %v, %v; want 3", total, err)
+	if total, err := store.SucceededRefundTotal(ctx, target); err != nil || total != (RefundTotal{Amount: 3}) {
+		t.Errorf("refund total %+v, %v; want 3", total, err)
 	}
 
 	unknown := target

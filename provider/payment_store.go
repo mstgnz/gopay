@@ -84,20 +84,27 @@ type PaymentKey struct {
 	ProviderPaymentID string
 }
 
+// PaymentRow is the sale as GoPay stored it at the start. The zero value means no row.
+type PaymentRow struct {
+	ID       int64
+	Amount   float64
+	Currency string
+}
+
 // PaymentStore persists payments and their events. The services own it; providers never see it.
 type PaymentStore interface {
 	// InsertPayment answers ErrPaymentStartInFlight while another start with the same reference runs.
 	InsertPayment(ctx context.Context, rec NewPaymentRecord) (int64, error)
 	RecordEvent(ctx context.Context, paymentRowID int64, ev PaymentEvent) error
 	// FindPayment returns the newest row for the key: a consumer id is not unique per tenant.
-	FindPayment(ctx context.Context, key PaymentKey) (int64, error)
+	FindPayment(ctx context.Context, key PaymentKey) (PaymentRow, error)
 	FindPaymentByStartLog(ctx context.Context, tenantID int, providerName string, startLogID int64) (int64, error)
 
 	OpenOperation(ctx context.Context, target OperationTarget, kind string, amount *float64, logID int64) (int64, error)
 	RecordRefundedBefore(ctx context.Context, opID, refundedMinor int64) error
 	CloseOperation(ctx context.Context, opID int64, outcome OperationOutcome) error
 	UnsettledOperation(ctx context.Context, target OperationTarget) (*PaymentOperation, error)
-	SucceededRefundTotal(ctx context.Context, target OperationTarget) (float64, error)
+	SucceededRefundTotal(ctx context.Context, target OperationTarget) (RefundTotal, error)
 }
 
 // SQLPaymentStore is the PostgreSQL PaymentStore.
@@ -209,14 +216,20 @@ func (s *SQLPaymentStore) RecordEvent(ctx context.Context, paymentRowID int64, e
 }
 
 // FindPayment returns the newest row for the key.
-func (s *SQLPaymentStore) FindPayment(ctx context.Context, key PaymentKey) (int64, error) {
+func (s *SQLPaymentStore) FindPayment(ctx context.Context, key PaymentKey) (PaymentRow, error) {
 	query := `
-		SELECT p.id FROM payments p
+		SELECT p.id, p.amount::float8, p.currency FROM payments p
 		JOIN providers pr ON pr.id = p.provider_id
 		WHERE p.tenant_id = $1 AND pr.name = $2 AND p.environment = $3 AND p.provider_payment_id = $4
 		ORDER BY p.id DESC
 		LIMIT 1`
-	return s.scanID(s.db.QueryRowContext(ctx, query, key.TenantID, key.Provider, key.Environment, key.ProviderPaymentID))
+	var row PaymentRow
+	err := s.db.QueryRowContext(ctx, query, key.TenantID, key.Provider, key.Environment, key.ProviderPaymentID).
+		Scan(&row.ID, &row.Amount, &row.Currency)
+	if err != nil {
+		return PaymentRow{}, findError(err)
+	}
+	return row, nil
 }
 
 // FindPaymentByStartLog returns the row a 3D callback belongs to: its state carries the start's log id.
@@ -225,18 +238,18 @@ func (s *SQLPaymentStore) FindPaymentByStartLog(ctx context.Context, tenantID in
 		SELECT p.id FROM payments p
 		JOIN providers pr ON pr.id = p.provider_id
 		WHERE pr.name = $1 AND p.start_log_id = $2 AND p.tenant_id = $3`
-	return s.scanID(s.db.QueryRowContext(ctx, query, providerName, startLogID, tenantID))
-}
-
-func (s *SQLPaymentStore) scanID(row *sql.Row) (int64, error) {
 	var id int64
-	if err := row.Scan(&id); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, ErrPaymentRowNotFound
-		}
-		return 0, fmt.Errorf("failed to find payment: %w", err)
+	if err := s.db.QueryRowContext(ctx, query, providerName, startLogID, tenantID).Scan(&id); err != nil {
+		return 0, findError(err)
 	}
 	return id, nil
+}
+
+func findError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPaymentRowNotFound
+	}
+	return fmt.Errorf("failed to find payment: %w", err)
 }
 
 func nullStatus(s PaymentStatus) any {

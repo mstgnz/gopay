@@ -48,6 +48,7 @@ func (p *YapiKrediProvider) Create3DPayment(ctx context.Context, request provide
 	}
 	if resp.Approved != approvedYes || resp.OOSData == nil || resp.OOSData.Data1 == "" || resp.OOSData.Sign == "" {
 		out.Status, out.ErrorCode = provider.StatusFailed, resp.RespCode
+		out.ResultCode = resultCodes[resp.RespCode]
 		out.Message = failureText(resp.RespText, "3D payment could not be started")
 		out.ProviderResponse = resultFields(resp)
 		return out, nil
@@ -123,6 +124,12 @@ func (p *YapiKrediProvider) Complete3DPayment(ctx context.Context, callbackState
 	}
 	fail := func(code, message string) (*provider.PaymentResponse, error) {
 		out.Status, out.ErrorCode, out.Message = provider.StatusFailed, code, message
+		out.ResultCode = resultCodes[code]
+		return out, nil
+	}
+	unverified := func() (*provider.PaymentResponse, error) {
+		out.Status, out.ErrorCode, out.Message = provider.StatusPending, errCodeUnverified, "3D payment result could not be verified"
+		out.ResultCode = resultCodes[errCodeUnverified]
 		return out, nil
 	}
 
@@ -182,22 +189,28 @@ func (p *YapiKrediProvider) Complete3DPayment(ctx context.Context, callbackState
 			Provider: providerName,
 			Fields:   map[string]any{"payment_id": xid, "error": err.Error()},
 		})
-		out.Status, out.ErrorCode, out.Message = provider.StatusPending, errCodeUnverified, "3D payment result could not be verified"
-		return out, nil
+		return unverified()
 	}
 	p.record("tranResponse", resultFields(tran))
 	out.ProviderResponse = resultFields(tran)
 
-	if tran.Approved != approvedYes && tran.Approved != approvedAlready {
+	switch tran.Approved {
+	case approvedYes, approvedAlready:
+	case approvedNo:
 		return fail(tran.RespCode, failureText(tran.RespText, "3D payment failed"))
+	default:
+		logger.Warn("Yapı Kredi 3D finance answer has no verdict", logger.LogContext{
+			Provider: providerName,
+			Fields:   map[string]any{"payment_id": xid, "approved": tran.Approved, "resp_code": tran.RespCode},
+		})
+		return unverified()
 	}
 	if !macEqual(tran.MAC, tranResponseMAC(tran.HostLogKey, xid, amount, posnetCurrencyTL, p.merchantID, first)) {
 		logger.Warn("Yapı Kredi 3D finance MAC does not match", logger.LogContext{
 			Provider: providerName,
 			Fields:   map[string]any{"payment_id": xid, "approved": tran.Approved},
 		})
-		out.Status, out.ErrorCode, out.Message = provider.StatusPending, errCodeUnverified, "3D payment result could not be verified"
-		return out, nil
+		return unverified()
 	}
 
 	out.Success, out.Status, out.Message = true, provider.StatusSuccessful, "3D payment completed successfully"

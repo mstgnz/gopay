@@ -24,6 +24,9 @@ type fakeStore struct {
 	byID      map[string]int64 // provider payment id -> row
 	byLog     map[int64]int64  // start log id -> row
 	findErr   error
+	totalErr  error   // SucceededRefundTotal fails with it
+	amount    float64 // of every stored sale
+	currency  string
 
 	ops      []*fakeOperation
 	opErr    error // OpenOperation fails with it
@@ -87,11 +90,19 @@ func (f *fakeStore) UnsettledOperation(_ context.Context, target OperationTarget
 	return nil, nil
 }
 
-func (f *fakeStore) SucceededRefundTotal(_ context.Context, target OperationTarget) (float64, error) {
-	total := 0.0
+func (f *fakeStore) SucceededRefundTotal(_ context.Context, target OperationTarget) (RefundTotal, error) {
+	var total RefundTotal
+	if f.totalErr != nil {
+		return total, f.totalErr
+	}
 	for _, op := range f.ops {
-		if op.on(target) && op.Kind == OperationRefund && op.Outcome == OutcomeSucceeded && op.Amount != nil {
-			total += *op.Amount
+		if !op.on(target) || op.Kind != OperationRefund || op.Outcome != OutcomeSucceeded {
+			continue
+		}
+		if op.Amount == nil {
+			total.Whole = true
+		} else {
+			total.Amount += *op.Amount
 		}
 	}
 	return total, nil
@@ -114,17 +125,17 @@ func (f *fakeStore) RecordEvent(ctx context.Context, id int64, ev PaymentEvent) 
 	return f.eventErr
 }
 
-func (f *fakeStore) FindPayment(_ context.Context, key PaymentKey) (int64, error) {
+func (f *fakeStore) FindPayment(_ context.Context, key PaymentKey) (PaymentRow, error) {
 	if f.findErr != nil {
-		return 0, f.findErr
+		return PaymentRow{}, f.findErr
 	}
 	if key.TenantID != recTenant || key.Provider != recProvider || key.Environment != recEnv {
-		return 0, ErrPaymentRowNotFound
+		return PaymentRow{}, ErrPaymentRowNotFound
 	}
 	if id, ok := f.byID[key.ProviderPaymentID]; ok {
-		return id, nil
+		return PaymentRow{ID: id, Amount: f.amount, Currency: f.currency}, nil
 	}
-	return 0, ErrPaymentRowNotFound
+	return PaymentRow{}, ErrPaymentRowNotFound
 }
 
 func (f *fakeStore) FindPaymentByStartLog(_ context.Context, tenantID int, providerName string, logID int64) (int64, error) {
@@ -290,11 +301,10 @@ func TestCreatePaymentRecordsTheAttemptAndItsOutcome(t *testing.T) {
 // The consumer may disconnect or the handler deadline pass after the provider took the money.
 func TestEventIsWrittenAfterTheRequestContextEnds(t *testing.T) {
 	s, store, _, _ := setupRecorded(t)
-	store.byID["P1"] = 6
 	ctx, cancel := context.WithCancel(recCtx())
 	cancel()
 
-	s.recordStatus(ctx, recTenant, recProvider, recEnv, "P1", 101, &PaymentResponse{Status: StatusSuccessful}, nil)
+	s.recordStatus(ctx, recProvider, PaymentRow{ID: 6}, 101, &PaymentResponse{Status: StatusSuccessful})
 	if len(store.events[6]) != 1 {
 		t.Errorf("event lost with the request context: %+v", store.events)
 	}
@@ -389,10 +399,10 @@ func TestCancelAndRefundEvents(t *testing.T) {
 			p.err = fmt.Errorf("send: %w", ErrProviderUnreachable)
 			_, _ = s.CancelPayment(recCtx(), recEnv, recProvider, CancelRequest{PaymentID: "P1"})
 		}, PaymentEvent{Kind: EventCancel, Status: paymentError, ErrorCode: "PROVIDER_UNREACHABLE", LogID: 101}},
-		{"refunded", func(s *PaymentService, p *scriptedProvider) {
+		{"partial refund leaves the payment paid", func(s *PaymentService, p *scriptedProvider) {
 			p.refund = &RefundResponse{Success: true}
 			_, _ = s.RefundPayment(recCtx(), recEnv, recProvider, RefundRequest{PaymentID: "P1", RefundAmount: amount})
-		}, PaymentEvent{Kind: EventRefund, Status: StatusRefunded, PaymentStatus: StatusRefunded, Amount: &amount, LogID: 101}},
+		}, PaymentEvent{Kind: EventRefund, Status: StatusRefunded, Amount: &amount, LogID: 101}},
 		{"full refund records no amount", func(s *PaymentService, p *scriptedProvider) {
 			p.refund = &RefundResponse{Success: true}
 			_, _ = s.RefundPayment(recCtx(), recEnv, recProvider, RefundRequest{PaymentID: "P1"})
@@ -405,7 +415,7 @@ func TestCancelAndRefundEvents(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, store, p, _ := setupRecorded(t)
-			store.byID["P1"] = 4
+			store.byID["P1"], store.amount = 4, 100
 			tc.run(s, p)
 			evs := store.events[4]
 			if len(evs) != 1 {
@@ -472,7 +482,7 @@ func TestRecordCallbackFindsTheRow(t *testing.T) {
 func TestRecorderWithoutStoreIsANoOp(t *testing.T) {
 	var r paymentRecorder
 	r.record(context.Background(), recProvider, 1, PaymentEvent{Kind: EventStart})
-	if r.find(context.Background(), PaymentKey{ProviderPaymentID: "P"}) != 0 {
+	if r.find(context.Background(), PaymentKey{ProviderPaymentID: "P"}) != (PaymentRow{}) {
 		t.Error("find without a store")
 	}
 	if r.findForCallback(context.Background(), recProvider, &CallbackState{}, 1) != 0 {

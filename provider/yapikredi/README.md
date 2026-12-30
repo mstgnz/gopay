@@ -54,7 +54,9 @@ there is no installment or commission inquiry.
 | Sale_Reverse, txnStatus 0, no Sale row (the sale's own row after a cancel) | cancelled |
 | Sale row + successful Sale_Reverse            | cancelled                           |
 | Paid Sale row + Sale_Reverse with txnStatus 0 (failed reversal) | successful        |
-| Sale row + more successful Return than Return_Reverse, partial refunds included | refunded |
+| Sale row + successful Returns below the sale amount | successful, with `refundedAmount` |
+| Sale row + successful Returns covering the whole sale amount | refunded |
+| Sale row + more successful Return than Return_Reverse rows, or a Return whose amount cannot be read | refunded, without `refundedAmount` |
 | Sale row, txnStatus 0                         | failed                              |
 | A row with a state or txnStatus GoPay does not know, or none | pending, logged as a warning |
 | No record (E219), 3D, callback page open      | pending                             |
@@ -62,11 +64,13 @@ there is no installment or commission inquiry.
 | No record, 3D, no callback logged, expired    | failed (`3D_SESSION_EXPIRED`, or the start's own error) |
 | No record, any other case                     | error: outcome unknown, query again |
 
-A cancel the bank declines answers `success: false` with the payment's unchanged status
-(`successful`) and the bank's code, e.g. `0211`.
+A cancel or refund the bank declines answers `success: false`, `status: failed`, the bank's code in `errorCode` and
+a `resultCode`: `USE_REFUND` for `0211`, `USE_CANCEL` for `0411`, else `DECLINED`. The payment itself does not change.
 
-A 3D finance call that got no answer, or whose MAC does not verify, answers `pending` with
-`VERIFICATION_UNAVAILABLE`; the status query settles it.
+A sale or 3D finance call that got no answer, or an answer without a verdict (`approved` neither 0, 1 nor 2), and a
+3D finance answer whose MAC does not verify, answer `pending` with
+`VERIFICATION_UNAVAILABLE` and `resultCode: UNKNOWN`; the status query settles it once the bank has a record. A sale
+without 3D that the bank never recorded keeps answering HTTP 500 there, and a person has to close it.
 
 ## Card data
 

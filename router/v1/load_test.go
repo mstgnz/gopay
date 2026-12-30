@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mstgnz/gopay/infra/config"
 	"github.com/mstgnz/gopay/provider"
 )
 
@@ -124,6 +125,61 @@ func TestLoadDistinctPaymentsAllSucceedOnce(t *testing.T) {
 	report(t, "status queries", statuses, time.Since(began))
 	if got := byStatus(statuses); got[http.StatusOK] != n {
 		t.Errorf("status queries answered %v", got)
+	}
+
+	// Half of them give a part back: each status must report its own refund and nobody else's.
+	began = time.Now()
+	refunds := burst(t, server, shop.token, n/2, 50, func(i int) (string, string, string) {
+		return http.MethodPost, paymentsPath("/refund"), encode(t, map[string]any{"paymentId": paid[i], "refundAmount": 4})
+	})
+	report(t, "partial refunds", refunds, time.Since(began))
+	if got := byStatus(refunds); got[http.StatusOK] != n/2 || bank.called("refund") != n/2 {
+		t.Errorf("refunds answered %v, the bank saw %d", got, bank.called("refund"))
+	}
+	statuses = burst(t, server, shop.token, n, 50, func(i int) (string, string, string) {
+		return http.MethodGet, paymentsPath("/" + paid[i]), ""
+	})
+	for i, h := range statuses {
+		var want any
+		if i < n/2 {
+			want = 4.0
+		}
+		if data := h.data(t); data["status"] != "successful" || data["refundedAmount"] != want {
+			t.Fatalf("payment %d of %d answered %s", i, n, h.Body)
+		}
+	}
+}
+
+// A second refund of the rest while the first still runs must wait, and the payment turns to refunded
+// only when all of it is back.
+func TestLoadSimultaneousPartialRefundsNeverExceedOne(t *testing.T) {
+	api := newFlow(t)
+	shop := api.newTenant()
+	bank := shop.useFakeBank()
+	id := shop.start(100)
+	bank.set(func(b *bankLedger) { b.delay = time.Second })
+	server := httptest.NewServer(api.router)
+	defer server.Close()
+
+	refund := encode(t, map[string]any{"paymentId": id, "refundAmount": 50})
+	stored := func() string {
+		var status string
+		if err := config.App().DB.QueryRow(`SELECT status FROM payments WHERE tenant_id = $1 AND provider_payment_id = $2`, shop.id, id).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+	for round, want := range []string{"successful", "refunded"} {
+		hits := burst(t, server, shop.token, 10, 10, func(int) (string, string, string) { return http.MethodPost, paymentsPath("/refund"), refund })
+		if got := byStatus(hits); got[http.StatusOK] != 1 || got[http.StatusConflict] != 9 {
+			t.Errorf("round %d answers %v, want one 200 and 9 times 409", round, got)
+		}
+		if got := stored(); got != want {
+			t.Errorf("after round %d the payment is stored as %s, want %s", round, got, want)
+		}
+	}
+	if p := bank.payment(id); p.refunded != 100 || p.refunds != 2 {
+		t.Errorf("the bank returned %v in %d refunds", p.refunded, p.refunds)
 	}
 }
 

@@ -123,6 +123,9 @@ func (s *PaymentService) CreatePayment(ctx context.Context, environment, provide
 	} else {
 		response, err = provider.CreatePayment(ctx, request)
 	}
+	if err == nil && response != nil {
+		applyStartContract(response, request.Use3D, request.Amount, request.Currency)
+	}
 	s.recorder.record(ctx, providerName, rowID, startEvent(response, err, logID))
 
 	// Preserve session ID in response
@@ -212,6 +215,9 @@ func (s *PaymentService) Complete3DPayment(ctx context.Context, providerName, st
 	callbackState.LogID = logID
 
 	response, err := provider.Complete3DPayment(ctx, callbackState, data)
+	if err == nil && response != nil {
+		applyCallbackContract(response, callbackState)
+	}
 	s.recordCallback(ctx, providerName, callbackState, startLogID, logID, response, err)
 
 	// Restore session ID from callback state
@@ -275,7 +281,12 @@ func (s *PaymentService) GetPaymentStatus(ctx context.Context, environment, prov
 
 	request.LogID = logID
 	response, err := provider.GetPaymentStatus(ctx, request)
-	s.recordStatus(ctx, tenantID, providerName, environment, request.PaymentID, logID, response, err)
+	if err == nil && response != nil {
+		key := PaymentKey{TenantID: tenantID, Provider: providerName, Environment: environment, ProviderPaymentID: request.PaymentID}
+		row := s.recorder.find(ctx, key)
+		s.recorder.applyStatusContract(ctx, provider, key, row, response)
+		s.recordStatus(ctx, providerName, row, logID, response)
+	}
 
 	processingMs := time.Since(startTime).Milliseconds()
 
@@ -345,6 +356,7 @@ func (s *PaymentService) CancelPayment(ctx context.Context, environment, provide
 			Success: true, Status: StatusCancelled, PaymentID: request.PaymentID,
 			Message: "Payment was already cancelled", SystemTime: &now,
 		}
+		applyCancelContract(resp, request.PaymentID, s.recorder.find(ctx, key))
 		s.logReplay(ctx, logID, resp, startTime)
 		return resp, nil
 	}
@@ -352,12 +364,16 @@ func (s *PaymentService) CancelPayment(ctx context.Context, environment, provide
 	response, err := provider.CancelPayment(ctx, request)
 	s.recorder.finishOperation(ctx, providerName, opID,
 		operationOutcome(response != nil && response.Success, response != nil && response.Declined, err))
-	if rowID := s.recorder.find(ctx, key); rowID > 0 {
+	row := s.recorder.find(ctx, key)
+	if err == nil && response != nil {
+		applyCancelContract(response, request.PaymentID, row)
+	}
+	if row.ID > 0 {
 		success, code := false, ""
 		if response != nil {
 			success, code = response.Success, response.ErrorCode
 		}
-		s.recorder.record(ctx, providerName, rowID, operationEvent(EventCancel, StatusCancelled, success, code, nil, logID, err))
+		s.recorder.record(ctx, providerName, row.ID, operationEvent(EventCancel, StatusCancelled, success, code, nil, logID, err))
 	}
 
 	processingMs := time.Since(startTime).Milliseconds()
@@ -439,12 +455,16 @@ func (s *PaymentService) RefundPayment(ctx context.Context, environment, provide
 	response, err := provider.RefundPayment(ctx, request)
 	s.recorder.finishOperation(ctx, providerName, opID,
 		operationOutcome(response != nil && response.Success, response != nil && response.Declined, err))
-	if rowID := s.recorder.find(ctx, key); rowID > 0 {
+	if err == nil && response != nil {
+		applyRefundContract(response, request)
+	}
+	if row := s.recorder.find(ctx, key); row.ID > 0 {
 		success, code := false, ""
 		if response != nil {
 			success, code = response.Success, response.ErrorCode
 		}
-		s.recorder.record(ctx, providerName, rowID, operationEvent(EventRefund, StatusRefunded, success, code, amount, logID, err))
+		event := operationEvent(EventRefund, StatusRefunded, success, code, amount, logID, err)
+		s.recorder.record(ctx, providerName, row.ID, s.recorder.refundEvent(ctx, key, row, event))
 	}
 
 	processingMs := time.Since(startTime).Milliseconds()

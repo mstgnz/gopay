@@ -78,7 +78,7 @@ func (h *PaymentHandler) ProcessPayment(w http.ResponseWriter, r *http.Request) 
 	// Process the payment
 	resp, err := h.paymentService.CreatePayment(ctx, environment, providerName, req)
 	if err != nil {
-		response.ErrorWithCode(w, paymentStartErrorStatus(err), "Payment failed", paymentStartErrorCode(err), err)
+		writePaymentStartError(w, err)
 		return
 	}
 
@@ -89,6 +89,15 @@ func (h *PaymentHandler) ProcessPayment(w http.ResponseWriter, r *http.Request) 
 // startErrorGeneric is the errorCode of every other failed start. It says nothing about the
 // outcome: a non-3D start can be charged while its call reports an error.
 const startErrorGeneric = "PAYMENT_ERROR"
+
+// writePaymentStartError answers a payment start that returned an error, with a card or a saved card.
+func writePaymentStartError(w http.ResponseWriter, err error) {
+	code, resultCode := paymentStartErrorCode(err), ""
+	if code == provider.CodeProviderUnreachable {
+		resultCode = string(provider.ResultProviderUnreachable)
+	}
+	response.ErrorWithCodes(w, paymentStartErrorStatus(err), "Payment failed", code, resultCode, err)
+}
 
 // paymentStartErrorCode is the errorCode of a failed payment start. PROVIDER_UNREACHABLE means the
 // failing call never connected; a start makes its charging call last, so no charge was sent.
@@ -385,11 +394,12 @@ func (h *PaymentHandler) HandleCallback(w http.ResponseWriter, r *http.Request) 
 		})
 		if paymentResp != nil && paymentResp.RedirectURL != "" {
 			h.postRedirect(w, paymentResp.RedirectURL, map[string]string{
-				"success":   "false",
-				"status":    "failed",
-				"errorCode": "500",
-				"message":   callbackFailedText,
-				"sessionId": paymentResp.SessionID,
+				"success":    "false",
+				"status":     "failed",
+				"errorCode":  "500",
+				"resultCode": string(provider.ResultUnknown), // the payment may have been taken
+				"message":    callbackFailedText,
+				"sessionId":  paymentResp.SessionID,
 			})
 		} else {
 			response.Error(w, http.StatusInternalServerError, callbackFailedText, nil)
@@ -403,7 +413,7 @@ func (h *PaymentHandler) HandleCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	h.postRedirect(w, paymentResp.RedirectURL, map[string]string{
+	form := map[string]string{
 		"success":       strconv.FormatBool(paymentResp.Success),
 		"paymentId":     paymentResp.PaymentID,
 		"status":        string(paymentResp.Status),
@@ -413,7 +423,11 @@ func (h *PaymentHandler) HandleCallback(w http.ResponseWriter, r *http.Request) 
 		"amount":        fmt.Sprintf("%.2f", paymentResp.Amount),
 		"currency":      paymentResp.Currency,
 		"sessionId":     paymentResp.SessionID,
-	})
+	}
+	if paymentResp.ResultCode != "" {
+		form["resultCode"] = string(paymentResp.ResultCode)
+	}
+	h.postRedirect(w, paymentResp.RedirectURL, form)
 }
 
 var urlSchemeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*:`)

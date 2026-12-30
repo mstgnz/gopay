@@ -166,15 +166,22 @@ func (s *SQLPaymentStore) UnsettledOperation(ctx context.Context, target Operati
 	return &op, nil
 }
 
+// RefundTotal is what GoPay recorded as refunded. Whole is a refund sent without an amount, which
+// returns everything; Amount does not count it.
+type RefundTotal struct {
+	Amount float64
+	Whole  bool
+}
+
 // SucceededRefundTotal is what GoPay recorded as refunded on the target.
-func (s *SQLPaymentStore) SucceededRefundTotal(ctx context.Context, target OperationTarget) (float64, error) {
-	var total float64
+func (s *SQLPaymentStore) SucceededRefundTotal(ctx context.Context, target OperationTarget) (RefundTotal, error) {
+	var total RefundTotal
 	err := s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(sum(amount), 0)::float8 FROM payment_operations
+		SELECT COALESCE(sum(amount), 0)::float8, COALESCE(bool_or(amount IS NULL), false) FROM payment_operations
 		WHERE `+operationOfTarget+` AND kind = 'refund' AND outcome = 'succeeded'`, target.args()...,
-	).Scan(&total)
+	).Scan(&total.Amount, &total.Whole)
 	if err != nil {
-		return 0, fmt.Errorf("failed to sum refunds: %w", err)
+		return RefundTotal{}, fmt.Errorf("failed to sum refunds: %w", err)
 	}
 	return total, nil
 }

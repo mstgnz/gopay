@@ -73,15 +73,15 @@ func (r paymentRecorder) record(ctx context.Context, providerName string, rowID 
 	}
 }
 
-// find returns the row for a consumer-held payment id, or 0 when there is none (payments started
-// before the table existed) or the lookup failed (logged).
-func (r paymentRecorder) find(ctx context.Context, key PaymentKey) int64 {
+// find returns the row for a consumer-held payment id, or the zero row when there is none (payments
+// started before the table existed) or the lookup failed (logged).
+func (r paymentRecorder) find(ctx context.Context, key PaymentKey) PaymentRow {
 	if r.store == nil || key.ProviderPaymentID == "" {
-		return 0
+		return PaymentRow{}
 	}
 	ctx, cancel := afterProvider(ctx)
 	defer cancel()
-	id, err := r.store.FindPayment(ctx, key)
+	row, err := r.store.FindPayment(ctx, key)
 	if err != nil {
 		if !errors.Is(err, ErrPaymentRowNotFound) {
 			logger.Error("Failed to find payment row", err, logger.LogContext{
@@ -89,9 +89,9 @@ func (r paymentRecorder) find(ctx context.Context, key PaymentKey) int64 {
 				Fields:   map[string]any{"payment_id": key.ProviderPaymentID},
 			})
 		}
-		return 0
+		return PaymentRow{}
 	}
-	return id
+	return row
 }
 
 // findForCallback returns the row a 3D callback belongs to: by the start's log id carried in the
@@ -116,7 +116,7 @@ func (r paymentRecorder) findForCallback(ctx context.Context, providerName strin
 	}
 	return r.find(ctx, PaymentKey{
 		TenantID: state.TenantID, Provider: providerName, Environment: state.Environment, ProviderPaymentID: state.PaymentID,
-	})
+	}).ID
 }
 
 // recordCallback records a 3D completion on the row its start opened.
@@ -132,17 +132,13 @@ func (s *PaymentService) recordCallback(ctx context.Context, providerName string
 	})
 }
 
-// recordStatus mirrors a status answer when it changes the row. An error or an unknown status is
-// not an answer about the payment, so nothing is written.
-func (s *PaymentService) recordStatus(ctx context.Context, tenantID int, providerName, environment, paymentID string, logID int64, resp *PaymentResponse, err error) {
-	if err != nil || resp == nil || !recordedStatuses[resp.Status] {
+// recordStatus mirrors a status answer when it changes the row. An unknown status is not an answer
+// about the payment, so nothing is written.
+func (s *PaymentService) recordStatus(ctx context.Context, providerName string, row PaymentRow, logID int64, resp *PaymentResponse) {
+	if !recordedStatuses[resp.Status] {
 		return
 	}
-	rowID := s.recorder.find(ctx, PaymentKey{TenantID: tenantID, Provider: providerName, Environment: environment, ProviderPaymentID: paymentID})
-	if rowID == 0 {
-		return
-	}
-	s.recorder.record(ctx, providerName, rowID, PaymentEvent{
+	s.recorder.record(ctx, providerName, row.ID, PaymentEvent{
 		Kind: EventStatus, Status: resp.Status, ErrorCode: resp.ErrorCode, LogID: logID,
 		PaymentStatus: resp.Status, OnlyOnChange: true,
 	})

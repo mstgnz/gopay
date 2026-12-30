@@ -106,21 +106,24 @@ type PaymentRequest struct {
 
 // PaymentResponse contains the result of a payment request
 type PaymentResponse struct {
-	Success          bool          `json:"success"`
-	Status           PaymentStatus `json:"status"`
-	Message          string        `json:"message,omitempty"`
-	ErrorCode        string        `json:"errorCode,omitempty"`
-	TransactionID    string        `json:"transactionId,omitempty"`
-	PaymentID        string        `json:"paymentId,omitempty"`
-	OrderID          string        `json:"orderId,omitempty"`
-	Amount           float64       `json:"amount,omitempty"`
-	Currency         string        `json:"currency"`
-	RedirectURL      string        `json:"redirectUrl,omitempty"`
-	HTML             string        `json:"html,omitempty"`
-	SystemTime       *time.Time    `json:"systemTime,omitempty"`
-	FraudStatus      int           `json:"fraudStatus,omitempty"`
-	ProviderResponse any           `json:"providerResponse,omitempty"`
-	SessionID        string        `json:"sessionId,omitempty"`
+	Success       bool          `json:"success"`
+	Status        PaymentStatus `json:"status"`
+	Message       string        `json:"message,omitempty"`
+	ErrorCode     string        `json:"errorCode,omitempty"`
+	TransactionID string        `json:"transactionId,omitempty"`
+	PaymentID     string        `json:"paymentId,omitempty"`
+	OrderID       string        `json:"orderId,omitempty"`
+	Amount        float64       `json:"amount,omitempty"`
+	Currency      string        `json:"currency"`
+	// RefundedAmount is what a status answer reports as given back; absent when nothing was or it is not known.
+	RefundedAmount   float64    `json:"refundedAmount,omitempty"`
+	ResultCode       ResultCode `json:"resultCode,omitempty"`
+	RedirectURL      string     `json:"redirectUrl,omitempty"`
+	HTML             string     `json:"html,omitempty"`
+	SystemTime       *time.Time `json:"systemTime,omitempty"`
+	FraudStatus      int        `json:"fraudStatus,omitempty"`
+	ProviderResponse any        `json:"providerResponse,omitempty"`
+	SessionID        string     `json:"sessionId,omitempty"`
 	// Declined is a cancel's definite no: the provider answered and moved no money. Not sent to consumers.
 	Declined bool `json:"-"`
 }
@@ -162,6 +165,7 @@ type RefundResponse struct {
 	RefundAmount float64    `json:"refundAmount,omitempty"`
 	Message      string     `json:"message,omitempty"`
 	ErrorCode    string     `json:"errorCode,omitempty"`
+	ResultCode   ResultCode `json:"resultCode,omitempty"`
 	SystemTime   *time.Time `json:"systemTime,omitempty"`
 	RawResponse  any        `json:"rawResponse,omitempty"`
 	// Declined is a definite no: the provider answered and moved no money. Not sent to consumers.

@@ -13,11 +13,11 @@ import (
 //
 // Paycell's documentation puts this on the merchant: when provisionAll times out, query
 // inquireAll, and if the money was captured send reverse (or refundAll once the day is settled)
-// so the books balance. Without it the customer is charged for a payment gopay reported as
-// failed, and nothing surfaces until the daily reconciliation.
+// so the books balance. Without it the customer is charged for a payment nobody confirmed, and
+// nothing surfaces until the daily reconciliation.
 //
-// Nothing here changes what the caller sees. The provision still returns its error; the
-// compensation runs detached and only writes to the payment's log row.
+// The caller gets the provision's error or a pending answer; the compensation runs detached and only
+// writes to the payment's log row. Until it reverses, a status query can answer successful.
 
 const (
 	responseCodeAlreadyReversed   = "2014" // reverse of a transaction that is already reversed
@@ -29,6 +29,7 @@ const (
 // provisionTimeoutCodes answer "no verdict", not "declined". A declined provision is a known
 // outcome and needs no compensation; these do not tell us whether the money moved.
 var provisionTimeoutCodes = map[string]bool{
+	"":     true, // an answer without a code
 	"3017": true, // Provision timeout
 	"3364": true, // Internal Timeout
 	"3383": true, // Single sale approve timeout
@@ -246,7 +247,7 @@ func (p *PaycellProvider) runProvisionCompensation(ctx context.Context, u unknow
 }
 
 // decideCompensation reads an inquireAll response and answers the only question that matters:
-// did Paycell capture money for a payment gopay reported as failed?
+// did Paycell capture money for a payment gopay never confirmed?
 func decideCompensation(resp *PaycellInquireResponse) compensationAction {
 	if resp == nil {
 		return compensationRetry

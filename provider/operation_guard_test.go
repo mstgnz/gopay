@@ -473,7 +473,7 @@ func (l *lockedStore) CloseOperation(ctx context.Context, id int64, outcome Oper
 	return l.fakeStore.CloseOperation(ctx, id, outcome)
 }
 
-func (l *lockedStore) SucceededRefundTotal(ctx context.Context, target OperationTarget) (float64, error) {
+func (l *lockedStore) SucceededRefundTotal(ctx context.Context, target OperationTarget) (RefundTotal, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.fakeStore.SucceededRefundTotal(ctx, target)

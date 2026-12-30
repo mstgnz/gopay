@@ -378,21 +378,18 @@ func TestCancelRefund_NothingSentWithoutASuccessfulSale(t *testing.T) {
 		return listAnswer(saleRow("IKSIRPF1", clientRef, status, trxDate, amount))
 	}
 	tests := []struct {
-		name    string
-		code    int
-		list    string
-		lookup  func(string) (string, error)
-		wantErr string
+		name       string
+		code       int
+		list       string
+		lookup     func(string) (string, error)
+		wantErr    string
+		refundOnly bool
 	}{
 		{name: "no record", list: noRecordAnswer, wantErr: "Listelenecek kayıt bulunamadı"},
 		{name: "sale failed", list: sale("ERROR", "28.07.2026 10:16:13", "870.00"), wantErr: "no successful sale"},
 		{name: "sale never completed", list: sale("NEW", "28.07.2026 10:16:13", "870.00"), wantErr: "no successful sale"},
-		// A cancel turns the sale's row into CANCEL (sandbox, 2026-12-03); nothing is left to cancel or refund.
-		{name: "already cancelled", list: listAnswer(listRow("IKSIRPF1", clientRef, "CANCEL", "SUCCESS")), wantErr: "already cancelled"},
-		{name: "cancelled in a separate row", list: listAnswer(
-			saleRow("IKSIRPF1", clientRef, "SUCCESS", "28.07.2026 10:16:13", "870.00"),
-			listRow("IKSIRPF9", clientRef, "CANCEL", "SUCCESS"),
-		), wantErr: "already cancelled"},
+		// Nothing is left to refund; a second cancel is a success (TestCancelOfACancelledSaleSucceeds).
+		{name: "already cancelled", list: listAnswer(listRow("IKSIRPF1", clientRef, "CANCEL", "SUCCESS")), wantErr: "already cancelled", refundOnly: true},
 		{name: "only another payment's sale", list: listAnswer(saleRow("IKSIRPF2", clientRef, "SUCCESS", "28.07.2026 10:16:13", "870.00")), wantErr: errPaymentNotListed.Error()},
 		{name: "TRX_DATE missing", list: sale("SUCCESS", "", "870.00"), wantErr: "TRX_DATE"},
 		{name: "TRX_DATE without a time", list: sale("SUCCESS", "28.07.2026", "870.00"), wantErr: "TRX_DATE"},
@@ -420,6 +417,9 @@ func TestCancelRefund_NothingSentWithoutASuccessfulSale(t *testing.T) {
 			_, cancelErr := p.CancelPayment(context.Background(), provider.CancelRequest{PaymentID: "IKSIRPF1"})
 			_, refundErr := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "IKSIRPF1", RefundAmount: 10})
 			for op, err := range map[string]error{"cancel": cancelErr, "refund": refundErr} {
+				if tt.refundOnly && op == "cancel" {
+					continue
+				}
 				if !errors.Is(err, provider.ErrNotSent) || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "not sent") {
 					t.Errorf("%s error %v, want a not-sent error mentioning %q", op, err, tt.wantErr)
 				}

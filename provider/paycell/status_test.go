@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -491,6 +492,17 @@ func inquireWithProvision(code, description, amount string) *PaycellInquireRespo
 	}
 }
 
+// Paycell refused the question, not the sale: the error names its code and gives no status.
+func TestGetPaymentStatus_RefusedInquiryIsAnError(t *testing.T) {
+	p, _ := newStatusTestProvider(t, provisionedLogs(), &PaycellInquireResponse{
+		ResponseHeader: PaycellResponseHeader{ResponseCode: "1", ResponseDescription: "System error"},
+	})
+	resp, err := getStatus(t, p)
+	if err == nil || resp != nil || !strings.Contains(err.Error(), "1 - System error") {
+		t.Errorf("got %+v, %v; want an error with the code and text of Paycell", resp, err)
+	}
+}
+
 func TestGetPaymentStatus_ProvisionedPathUnchanged(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -528,13 +540,6 @@ func TestGetPaymentStatus_ProvisionedPathUnchanged(t *testing.T) {
 				ResponseHeader: PaycellResponseHeader{ResponseCode: responseCodeProcessing},
 			},
 			status: provider.StatusPending, errorCode: responseCodeProcessing,
-		},
-		{
-			name: "header error",
-			inquire: &PaycellInquireResponse{
-				ResponseHeader: PaycellResponseHeader{ResponseCode: "1", ResponseDescription: "System error"},
-			},
-			status: provider.StatusFailed, errorCode: "1",
 		},
 	}
 

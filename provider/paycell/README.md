@@ -195,11 +195,13 @@ if err != nil {
     log.Fatal(err)
 }
 
-if response.Success {
+switch response.Status {
+case provider.StatusSuccessful:
     log.Printf("Payment successful: %s", response.PaymentID)
-} else {
-    log.Printf("Payment failed: %s", response.Message)
-    log.Printf("Error code: %s", response.ErrorCode)
+case provider.StatusFailed:
+    log.Printf("Payment failed: %s (%s)", response.Message, response.ErrorCode)
+default: // the card may have been charged: ask for the status, do not start again
+    log.Printf("Payment %s is open: %s", response.PaymentID, response.ResultCode)
 }
 ```
 
@@ -255,8 +257,26 @@ log.Printf("Amount: %.2f %s", response.Amount, response.Currency)
 log.Printf("Message: %s", response.Message)
 ```
 
-With a provision logged, the status comes from Paycell's inquireAll. Without one, it comes from GoPay's
-own log and Paycell is not called:
+With a provision logged, the status comes from the rows of Paycell's inquireAll. The sale row is the payment; a
+refused reverse or refund does not change it:
+
+| inquireAll | GoPay `status` |
+| --- | --- |
+| `SALE` row `0` | `successful` |
+| `SALE` row `0` and successful `REFUND` rows | `successful` with `refundedAmount`; `refunded` once they cover the whole sale |
+| a successful `REVERSE` row | `cancelled` |
+| `SALE` row `3023`, or no row yet | `pending`, `resultCode: PROCESSING` |
+| `SALE` row with a timeout code (`3017`, `3364`, `3383`) or without a code | `pending`, `errorCode` = the code, `resultCode: UNKNOWN` |
+| `SALE` row with any other code | `failed`, `errorCode` = the code, `resultCode` below |
+| the inquiry itself answered `2013` or `3023` | `pending`, `resultCode: PROCESSING` |
+| the inquiry itself refused with any other code | HTTP 500: it says nothing about the sale |
+
+`resultCode` is `INSUFFICIENT_FUNDS` for `4001`, `USE_REFUND` for a cancel refused because the day is closed,
+`PROCESSING` for `3023`, `UNKNOWN` for the provision timeout codes and an answer without a code, and `DECLINED` for the rest. A cancel answered
+`2014` (already reversed) is a success. A sale without 3D, a saved-card sale included, answered `3023` or a timeout
+code is `pending` too; a cancel or refund answered so stays `failed`, because that operation is not done.
+
+Without a provision, the status comes from GoPay's own log and Paycell is not called:
 
 | Logged | GoPay `status` |
 | --- | --- |
@@ -264,7 +284,7 @@ own log and Paycell is not called:
 | 3D result successful, no provision | HTTP 500: a provision may have been sent unlogged |
 | callback reached provisioning, outcome not logged | HTTP 500 |
 | 3D session, no callback, callback URL still open (45 min) | `pending` |
-| 3D session, no callback, callback URL expired | `failed`, `errorCode: 3D_SESSION_EXPIRED` |
+| 3D session, no callback, callback URL expired | `failed`, `errorCode: 3D_SESSION_EXPIRED`, `resultCode: SESSION_EXPIRED` |
 | 3D session, callback accepted but not logged | HTTP 500 |
 | callback logged without a 3D result | `pending` |
 | nothing | HTTP 500 |
