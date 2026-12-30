@@ -144,6 +144,10 @@ curl -X GET "http://localhost:9999/v1/payments/nkolay/{paymentID}?environment=pr
 | no record (`CORE0305`) for a `gopay_...` id whose 3D start Nkolay rejected | `failed`, with the start's `errorCode` and message |
 | any other no record (a failed `CANCEL` row alone included), or Nkolay error | HTTP 500, never a guessed status |
 
+`amount` is the sale row's `TRANSACTION_AMOUNT`, the amount GoPay sent, for any installment count.
+`AUTHORIZATION_AMOUNT`, what the card paid with Nkolay's commission, is not reported. The field is left out
+when no sale row is listed (a cancelled sale) or its amount cannot be read.
+
 A `gopay_...` id means Nkolay returned no `REFERENCE_CODE` because it refused the 3D start, so no bank
 page was shown and nothing can be charged. The `failed` answer needs both Nkolay's refusal (logged on the
 `/payment/3d` row) and PaymentList's `CORE0305`; a sale row in PaymentList always wins.
@@ -190,15 +194,19 @@ paynkolay.com.tr/entegrasyon/09-cancel-refund-payment.php. `paymentId` is the Nk
 | --- | --- |
 | Nkolay `responseCode` 2 | HTTP 200, `success: true`, `status` `cancelled` / `refunded` |
 | another `responseCode` | HTTP 200, `success: false`, `status: failed`, `errorCode` from Nkolay's `ERROR_CODE` (else the code) |
-| answer without a response code, unreadable, HTTP error, no connection | HTTP 500, error `failed to cancel payment` / `failed to refund payment`: the outcome is unknown |
-| no successful sale in PaymentList, sale already cancelled, PaymentList error, `gopay_...` id | HTTP 500, error `cancel not sent` / `refund not sent`: nothing reached Nkolay |
+| answer without a response code, unreadable, HTTP error, timeout | HTTP 500, error `failed to cancel payment` / `failed to refund payment`: the outcome is unknown |
+| no connection to Nkolay | HTTP 503: nothing was sent |
+| no successful sale in PaymentList, sale already cancelled, PaymentList error, `gopay_...` id | HTTP 503, error `cancel not sent` / `refund not sent`: no cancel or refund reached Nkolay |
 
 The request (with `sx` redacted) and Nkolay's answer are written to the operation's log row under
 `providerCancelRefundRequest` and `providerCancelRefundResponse`.
 
-Not yet seen on the sandbox: how PaymentList lists a successful refund. If a refund turns the sale's own
-row into `REFUND`, as a cancel turns it into `CANCEL`, then status and a second refund of that payment
-answer HTTP 500, and the second refund is not sent.
+After an unknown outcome GoPay answers 409 to every further cancel and refund of that payment, until an operator
+checks Nkolay's panel and closes the operation. An answered `responseCode` other than 2 does not lock the payment.
+
+Seen on the sandbox (2026-12-30): a partial refund gave no answer within 45 seconds, yet PaymentList listed it as its
+own row, `REFUNDP` with status `NEW`, beside the unchanged `SALES` `SUCCESS` row. GoPay ignores `REFUNDP` rows, so the
+status stays `successful`. Not yet seen: a refund row with status `SUCCESS`, and how a full refund is listed.
 
 ## Response Format
 

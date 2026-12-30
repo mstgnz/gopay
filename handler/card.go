@@ -277,6 +277,8 @@ func (h *CardHandler) writeServiceError(w http.ResponseWriter, message string, e
 		response.Error(w, http.StatusBadRequest, "Provider does not support card storage", err)
 	case errors.Is(err, provider.ErrSavedCardNotFound):
 		response.Error(w, http.StatusNotFound, "Saved card not found", err)
+	case errors.Is(err, provider.ErrPaymentStartInFlight):
+		response.ErrorWithCode(w, http.StatusConflict, message, provider.CodePaymentInProgress, err)
 	default:
 		response.Error(w, http.StatusInternalServerError, message, err)
 	}

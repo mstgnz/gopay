@@ -3,15 +3,17 @@ package handler
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/mstgnz/gopay/infra/logger"
 	"github.com/mstgnz/gopay/infra/middle"
 	"github.com/mstgnz/gopay/infra/postgres"
 	"github.com/mstgnz/gopay/infra/response"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // AnalyticsHandler handles analytics related HTTP requests
@@ -80,7 +82,6 @@ type AnalyticsFilters struct {
 	TenantID    *int    `json:"tenantId,omitempty"`
 	ProviderID  *string `json:"providerId,omitempty"`
 	Environment *string `json:"environment,omitempty"`
-	Hours       int     `json:"hours"` // Keep for backwards compatibility
 	Month       int     `json:"month"` // For trends chart
 	Year        int     `json:"year"`  // For trends chart
 }
@@ -122,7 +123,6 @@ const noTenant = -1
 func (h *AnalyticsHandler) parseAnalyticsFilters(r *http.Request) AnalyticsFilters {
 	now := time.Now()
 	filters := AnalyticsFilters{
-		Hours: 24,               // default for backwards compatibility
 		Month: int(now.Month()), // default to current month (1-12)
 		Year:  now.Year(),       // default to current year
 	}
@@ -173,137 +173,6 @@ func (h *AnalyticsHandler) parseAnalyticsFilters(r *http.Request) AnalyticsFilte
 	return filters
 }
 
-// getRealDashboardStats fetches real analytics data from PostgreSQL
-func (h *AnalyticsHandler) getRealDashboardStats(ctx context.Context, filters AnalyticsFilters) (DashboardStats, error) {
-	// Get providers that actually have tenant configurations
-	configuredProviders, err := h.logger.GetActiveProviders(ctx)
-	if err != nil {
-		return DashboardStats{}, fmt.Errorf("failed to get active providers: %w", err)
-	}
-
-	// Extract provider keys
-	var providers []string
-	for _, provider := range configuredProviders {
-		providers = append(providers, provider["id"].(string))
-	}
-
-	// Filter by specific provider if requested
-	if filters.ProviderID != nil {
-		providers = []string{*filters.ProviderID}
-	}
-
-	var totalPayments int
-	var totalSuccessful int
-	var totalVolume float64
-	var totalResponseTime float64
-	var responseTimeCount int
-	activeTenants := make(map[int]bool)
-	activeProviders := make(map[string]bool)
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		// Get all active tenant IDs from PostgreSQL
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	for _, tenantID := range tenantIDs {
-		for _, provider := range providers {
-			// Get provider stats from PostgreSQL with environment filter
-			providerStats, err := h.getPaymentStatsWithEnv(ctx, tenantID, provider, filters.Hours, filters.Environment)
-			if err != nil {
-				continue // Skip provider if error
-			}
-
-			// Extract stats from PostgreSQL response
-			if totalReq, ok := providerStats["total_requests"].(int); ok && totalReq > 0 {
-				totalPayments += totalReq
-				activeTenants[tenantID] = true
-				activeProviders[provider] = true
-			}
-			if successReq, ok := providerStats["success_count"].(int); ok {
-				totalSuccessful += successReq
-			}
-			if avgTime, ok := providerStats["avg_processing_ms"].(float64); ok && avgTime > 0 {
-				totalResponseTime += avgTime
-				responseTimeCount++
-			}
-
-			// Get payment volumes from PostgreSQL
-			volume, err := h.getProviderVolumeWithFilters(ctx, tenantID, provider, filters)
-			if err == nil {
-				totalVolume += volume
-			}
-		}
-	}
-
-	// Calculate success rate
-	successRate := 0.0
-	if totalPayments > 0 {
-		successRate = (float64(totalSuccessful) / float64(totalPayments)) * 100
-	}
-
-	// Calculate average response time
-	avgResponseTime := 0.0
-	if responseTimeCount > 0 {
-		avgResponseTime = totalResponseTime / float64(responseTimeCount)
-	}
-
-	// Round to 2 decimal places
-	successRate = float64(int(successRate*100)) / 100
-	totalVolume = float64(int(totalVolume*100)) / 100
-	avgResponseTime = float64(int(avgResponseTime*100)) / 100
-
-	environment := "all"
-	if filters.Environment != nil {
-		environment = *filters.Environment
-	}
-
-	return DashboardStats{
-		TotalPayments:       totalPayments,
-		SuccessRate:         successRate,
-		TotalVolume:         totalVolume,
-		AvgResponseTime:     avgResponseTime,
-		TotalPaymentsChange: h.calculatePaymentChangeWithFilters(filters),
-		SuccessRateChange:   h.calculateSuccessRateChangeWithFilters(filters),
-		TotalVolumeChange:   h.calculateVolumeChangeWithFilters(filters),
-		AvgResponseChange:   h.calculateResponseTimeChangeWithFilters(filters),
-		ActiveTenants:       len(activeTenants),
-		ActiveProviders:     len(activeProviders),
-		Environment:         environment,
-	}, nil
-}
-
-// getProviderVolumeWithFilters calculates total payment volume for a provider with filters
-func (h *AnalyticsHandler) getProviderVolumeWithFilters(ctx context.Context, tenantID int, provider string, filters AnalyticsFilters) (float64, error) {
-	// Create filters for PostgreSQL search
-	searchFilters := map[string]any{
-		"start_date": time.Now().Add(-time.Duration(filters.Hours) * time.Hour),
-		"end_date":   time.Now(),
-	}
-
-	// Add environment filter if specified
-	if filters.Environment != nil {
-		searchFilters["environment"] = *filters.Environment
-	}
-
-	logs, err := h.logger.SearchPaymentLogs(ctx, tenantID, provider, searchFilters)
-	if err != nil {
-		return 0, err
-	}
-
-	var totalVolume float64
-	for _, log := range logs {
-		if log.PaymentInfo != nil && log.PaymentInfo.Amount > 0 {
-			totalVolume += log.PaymentInfo.Amount
-		}
-	}
-
-	return totalVolume, nil
-}
-
 // GetProviderStats returns provider-specific statistics
 func (h *AnalyticsHandler) GetProviderStats(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -332,218 +201,6 @@ func (h *AnalyticsHandler) GetProviderStats(w http.ResponseWriter, r *http.Reque
 	}
 
 	response.Success(w, http.StatusOK, "Provider stats retrieved successfully", providers)
-}
-
-// getRealProviderStats fetches real provider statistics from PostgreSQL
-func (h *AnalyticsHandler) getRealProviderStats(ctx context.Context, filters AnalyticsFilters) ([]ProviderStats, error) {
-	// Get providers that actually have tenant configurations
-	configuredProviders, err := h.logger.GetActiveProviders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get active providers: %w", err)
-	}
-
-	// Filter by specific provider if requested
-	if filters.ProviderID != nil {
-		filtered := []map[string]any{}
-		for _, provider := range configuredProviders {
-			if provider["id"].(string) == *filters.ProviderID {
-				filtered = append(filtered, provider)
-				break
-			}
-		}
-		configuredProviders = filtered
-	}
-
-	stats := make([]ProviderStats, len(configuredProviders))
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	for i, provider := range configuredProviders {
-		providerKey := provider["id"].(string)
-		providerName := provider["name"].(string)
-		realTenantCount := provider["tenant_count"].(int)
-
-		status := "offline"
-		responseTime := "0ms"
-		transactions := 0
-		successRate := 0.0
-
-		// Aggregate stats across all tenants for this provider
-		for _, tenantID := range tenantIDs {
-			// Get provider stats from PostgreSQL with environment consideration
-			providerStats, err := h.getPaymentStatsWithEnv(ctx, tenantID, providerKey, filters.Hours, filters.Environment)
-
-			if err == nil {
-				// Extract stats from PostgreSQL response
-				if totalReq, ok := providerStats["total_requests"].(int); ok {
-					transactions += totalReq
-				}
-				if successCount, ok := providerStats["success_count"].(int); ok && transactions > 0 {
-					// Recalculate success rate with aggregated data
-					if totalTrans := transactions; totalTrans > 0 {
-						successRate = (float64(successCount) / float64(totalTrans)) * 100
-					}
-				}
-				if avgTime, ok := providerStats["avg_processing_ms"].(float64); ok && avgTime > 0 {
-					responseTime = fmt.Sprintf("%.0fms", avgTime)
-					// Mark as degraded if response time > 400ms
-					if avgTime > 400 {
-						status = "degraded"
-					}
-				}
-			}
-		}
-
-		// Only use real data - set status to online only if there are transactions and not already degraded
-		if transactions > 0 && status != "degraded" {
-			status = "online"
-		}
-
-		// Round success rate to 2 decimal places
-		successRate = float64(int(successRate*100)) / 100
-
-		environment := "all"
-		if filters.Environment != nil {
-			environment = *filters.Environment
-		}
-
-		stats[i] = ProviderStats{
-			Name:         providerName,
-			Status:       status,
-			ResponseTime: responseTime,
-			Transactions: transactions,
-			SuccessRate:  successRate,
-			Environment:  environment,
-			TenantCount:  realTenantCount,
-		}
-	}
-
-	return stats, nil
-}
-
-// getActiveTenants gets all tenant IDs from PostgreSQL
-func (h *AnalyticsHandler) getActiveTenants(ctx context.Context) []int {
-	tenants, err := h.logger.GetAllTenants(ctx)
-	if err != nil {
-		// Return fallback if database query fails
-		return []int{1}
-	}
-
-	tenantIDs := make([]int, 0, len(tenants))
-	for _, tenant := range tenants {
-		if id, ok := tenant["id"].(int); ok {
-			tenantIDs = append(tenantIDs, id)
-		}
-	}
-
-	// If no tenants found, return a default set
-	if len(tenantIDs) == 0 {
-		tenantIDs = []int{1}
-	}
-
-	return tenantIDs
-}
-
-// getPaymentStatsWithEnv gets payment stats with environment filter (wrapper method)
-func (h *AnalyticsHandler) getPaymentStatsWithEnv(ctx context.Context, tenantID int, provider string, hours int, environment *string) (map[string]any, error) {
-	// This is a wrapper method since GetPaymentStatsWithEnv doesn't exist in postgres.Logger
-	// For now, we'll use the existing method and filter by environment in application logic
-	stats, err := h.logger.GetPaymentStats(ctx, tenantID, provider, hours)
-	if err != nil {
-		return nil, err
-	}
-
-	// If environment filter is specified, filter the results based on environment
-	if environment != nil {
-		// Get detailed logs to filter by environment
-		searchFilters := map[string]any{
-			"start_date": time.Now().Add(-time.Duration(hours) * time.Hour),
-			"end_date":   time.Now(),
-		}
-
-		logs, err := h.logger.SearchPaymentLogs(ctx, tenantID, provider, searchFilters)
-		if err != nil {
-			// If we can't get detailed logs, return unfiltered stats
-			return stats, nil
-		}
-
-		// Filter logs by environment
-		var filteredLogs []postgres.PaymentLog
-		for _, log := range logs {
-			// Check if the log contains environment information
-			if log.Request != nil {
-				// Check for environment in request data
-				if env, ok := log.Request["environment"].(string); ok {
-					if env == *environment {
-						filteredLogs = append(filteredLogs, log)
-					}
-				} else {
-					// If no environment in request, check response data
-					if log.Response != nil {
-						if env, ok := log.Response["environment"].(string); ok {
-							if env == *environment {
-								filteredLogs = append(filteredLogs, log)
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Recalculate stats based on filtered logs
-		if len(filteredLogs) > 0 {
-			totalRequests := len(filteredLogs)
-			successCount := 0
-			errorCount := 0
-			var totalProcessingMs float64
-			processingCount := 0
-
-			for _, log := range filteredLogs {
-				// Check success status
-				if log.Response != nil {
-					if success, ok := log.Response["success"].(bool); ok && success {
-						successCount++
-					} else {
-						errorCount++
-					}
-				}
-
-				// Calculate processing time
-				if log.ProcessingMs > 0 {
-					totalProcessingMs += float64(log.ProcessingMs)
-					processingCount++
-				}
-			}
-
-			// Update stats with filtered data
-			stats["total_requests"] = totalRequests
-			stats["success_count"] = successCount
-			stats["error_count"] = errorCount
-
-			if totalRequests > 0 {
-				stats["success_rate"] = (float64(successCount) / float64(totalRequests)) * 100
-			}
-
-			if processingCount > 0 {
-				stats["avg_processing_ms"] = totalProcessingMs / float64(processingCount)
-			}
-		} else {
-			// No logs found for the specified environment, return zero stats
-			stats["total_requests"] = 0
-			stats["success_count"] = 0
-			stats["error_count"] = 0
-			stats["success_rate"] = 0.0
-			stats["avg_processing_ms"] = 0.0
-		}
-	}
-
-	return stats, nil
 }
 
 // GetRecentActivity returns recent payment activity
@@ -584,568 +241,6 @@ func (h *AnalyticsHandler) GetRecentActivity(w http.ResponseWriter, r *http.Requ
 	}
 
 	response.Success(w, http.StatusOK, "Recent activity retrieved successfully", activities)
-}
-
-// getRealRecentActivity fetches real recent activity from PostgreSQL
-func (h *AnalyticsHandler) getRealRecentActivity(ctx context.Context, filters AnalyticsFilters, limit int) ([]RecentActivity, error) {
-	// Get all recent activities from provider tables
-	activities, err := h.logger.GetAllRecentActivity(ctx, limit*2) // Get more to filter
-	if err != nil {
-		return []RecentActivity{}, err
-	}
-
-	var filteredActivities []RecentActivity
-
-	for _, activity := range activities {
-		// Apply filters
-		if filters.TenantID != nil {
-			if tenantID, ok := activity["tenant_id"].(int); ok {
-				if tenantID != *filters.TenantID {
-					continue
-				}
-			}
-		}
-
-		if filters.ProviderID != nil {
-			providerName := strings.ToLower(activity["provider"].(string))
-			if !strings.Contains(providerName, *filters.ProviderID) {
-				continue
-			}
-		}
-
-		if filters.Environment != nil {
-			// For now, we don't have environment detection in the data
-			// Could be enhanced later to detect from the actual data
-		}
-
-		// Convert to RecentActivity struct
-		recentActivity := RecentActivity{
-			Type:     activity["type"].(string),
-			Provider: activity["provider"].(string),
-			Amount:   activity["amount"].(string),
-			Status:   activity["status"].(string),
-			Time:     activity["time"].(string),
-			ID:       activity["id"].(string),
-			TenantID: fmt.Sprintf("%d", activity["tenant_id"].(int)),
-			Env:      activity["env"].(string),
-			Request:  activity["request"].(string),
-			Response: activity["response"].(string),
-			Endpoint: activity["endpoint"].(string),
-		}
-
-		filteredActivities = append(filteredActivities, recentActivity)
-
-		// Stop if we have enough activities
-		if len(filteredActivities) >= limit {
-			break
-		}
-	}
-
-	return filteredActivities, nil
-}
-
-// GetPaymentTrends returns payment trends data for charts
-func (h *AnalyticsHandler) GetPaymentTrends(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-
-	// Parse filters from query parameters
-	filters := h.parseAnalyticsFilters(r)
-
-	var trends map[string]any
-	var err error
-
-	if h.logger != nil {
-		trends, err = h.getRealPaymentTrends(ctx, filters)
-		if err != nil {
-			logger.Warn("Failed to get real payment trends", logger.LogContext{
-				TenantID: fmt.Sprintf("%v", filters.TenantID),
-				Fields: map[string]any{
-					"error":   err.Error(),
-					"filters": filters,
-				},
-			})
-			trends = map[string]any{
-				"labels": []string{},
-				"datasets": []map[string]any{
-					{
-						"label":           "Successful Payments",
-						"data":            []int{},
-						"borderColor":     "#10B981",
-						"backgroundColor": "rgba(16, 185, 129, 0.1)",
-					},
-					{
-						"label":           "Failed Payments",
-						"data":            []int{},
-						"borderColor":     "#EF4444",
-						"backgroundColor": "rgba(239, 68, 68, 0.1)",
-					},
-				},
-				"volume": []float64{},
-			}
-		}
-	} else {
-		trends = map[string]any{
-			"labels": []string{},
-			"datasets": []map[string]any{
-				{
-					"label":           "Successful Payments",
-					"data":            []int{},
-					"borderColor":     "#10B981",
-					"backgroundColor": "rgba(16, 185, 129, 0.1)",
-				},
-				{
-					"label":           "Failed Payments",
-					"data":            []int{},
-					"borderColor":     "#EF4444",
-					"backgroundColor": "rgba(239, 68, 68, 0.1)",
-				},
-			},
-			"volume": []float64{},
-		}
-	}
-
-	response.Success(w, http.StatusOK, "Payment trends retrieved successfully", trends)
-}
-
-// getRealPaymentTrends fetches real payment trends from PostgreSQL
-func (h *AnalyticsHandler) getRealPaymentTrends(ctx context.Context, filters AnalyticsFilters) (map[string]any, error) {
-	// Get providers that actually have tenant configurations
-	configuredProviders, err := h.logger.GetActiveProviders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get active providers: %w", err)
-	}
-
-	// Extract provider keys
-	var providers []string
-	for _, provider := range configuredProviders {
-		providers = append(providers, provider["id"].(string))
-	}
-
-	// Filter by specific provider if requested
-	if filters.ProviderID != nil {
-		providers = []string{*filters.ProviderID}
-	}
-
-	// Track combined daily data
-	dailyData := make(map[string]struct {
-		successful int
-		failed     int
-		volume     float64
-	})
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	// Collect data from all tenants and providers
-	for _, tenantID := range tenantIDs {
-		for _, provider := range providers {
-			trends, err := h.logger.GetPaymentTrendsMonthly(ctx, tenantID, provider, filters.Month, filters.Year)
-			if err != nil {
-				continue // Skip provider if error
-			}
-
-			// Extract data from trends and aggregate
-			if labels, ok := trends["labels"].([]string); ok {
-				if datasets, ok := trends["datasets"].([]map[string]any); ok && len(datasets) >= 2 {
-					if successData, ok := datasets[0]["data"].([]int); ok {
-						if failedData, ok := datasets[1]["data"].([]int); ok {
-							if volumeData, ok := trends["volume"].([]float64); ok {
-								// Combine data by day
-								for i, label := range labels {
-									if i < len(successData) && i < len(failedData) && i < len(volumeData) {
-										if existing, exists := dailyData[label]; exists {
-											existing.successful += successData[i]
-											existing.failed += failedData[i]
-											existing.volume += volumeData[i]
-											dailyData[label] = existing
-										} else {
-											dailyData[label] = struct {
-												successful int
-												failed     int
-												volume     float64
-											}{
-												successful: successData[i],
-												failed:     failedData[i],
-												volume:     volumeData[i],
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// If no data found, return empty trends structure with the month's days
-	if len(dailyData) == 0 {
-		// Generate empty data for all days in the month
-		emptyLabels := []string{}
-		emptySuccess := []int{}
-		emptyFailed := []int{}
-		emptyVolume := []float64{}
-
-		// Generate day labels for the selected month
-		firstDay := time.Date(filters.Year, time.Month(filters.Month), 1, 0, 0, 0, 0, time.UTC)
-		currentDay := firstDay
-		for currentDay.Month() == time.Month(filters.Month) && currentDay.Year() == filters.Year {
-			emptyLabels = append(emptyLabels, currentDay.Format("Jan 2"))
-			emptySuccess = append(emptySuccess, 0)
-			emptyFailed = append(emptyFailed, 0)
-			emptyVolume = append(emptyVolume, 0.0)
-			currentDay = currentDay.AddDate(0, 0, 1)
-		}
-
-		return map[string]any{
-			"labels": emptyLabels,
-			"datasets": []map[string]any{
-				{
-					"label":           "Successful Payments",
-					"data":            emptySuccess,
-					"borderColor":     "#10B981",
-					"backgroundColor": "rgba(16, 185, 129, 0.1)",
-				},
-				{
-					"label":           "Failed Payments",
-					"data":            emptyFailed,
-					"borderColor":     "#EF4444",
-					"backgroundColor": "rgba(239, 68, 68, 0.1)",
-				},
-			},
-			"volume": emptyVolume,
-		}, nil
-	}
-
-	// Convert aggregated data to arrays maintaining chronological order
-	firstDay := time.Date(filters.Year, time.Month(filters.Month), 1, 0, 0, 0, 0, time.UTC)
-	var combinedLabels []string
-	var combinedSuccessData []int
-	var combinedFailedData []int
-	var combinedVolumeData []float64
-
-	currentDay := firstDay
-	for currentDay.Month() == time.Month(filters.Month) && currentDay.Year() == filters.Year {
-		dayLabel := currentDay.Format("Jan 2")
-		combinedLabels = append(combinedLabels, dayLabel)
-
-		if data, exists := dailyData[dayLabel]; exists {
-			combinedSuccessData = append(combinedSuccessData, data.successful)
-			combinedFailedData = append(combinedFailedData, data.failed)
-			combinedVolumeData = append(combinedVolumeData, data.volume)
-		} else {
-			// No data for this day, fill with zeros
-			combinedSuccessData = append(combinedSuccessData, 0)
-			combinedFailedData = append(combinedFailedData, 0)
-			combinedVolumeData = append(combinedVolumeData, 0.0)
-		}
-
-		currentDay = currentDay.AddDate(0, 0, 1)
-	}
-
-	return map[string]any{
-		"labels": combinedLabels,
-		"datasets": []map[string]any{
-			{
-				"label":           "Successful Payments",
-				"data":            combinedSuccessData,
-				"borderColor":     "#10B981",
-				"backgroundColor": "rgba(16, 185, 129, 0.1)",
-			},
-			{
-				"label":           "Failed Payments",
-				"data":            combinedFailedData,
-				"borderColor":     "#EF4444",
-				"backgroundColor": "rgba(239, 68, 68, 0.1)",
-			},
-		},
-		"volume": combinedVolumeData,
-	}, nil
-}
-
-// calculatePaymentChangeWithFilters calculates the percentage change in payment count from previous period
-func (h *AnalyticsHandler) calculatePaymentChangeWithFilters(filters AnalyticsFilters) string {
-	if h.logger == nil {
-		return "+12.5% from yesterday"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Get providers that actually have tenant configurations
-	configuredProviders, err := h.logger.GetActiveProviders(ctx)
-	if err != nil {
-		return "+12.5% from yesterday" // fallback
-	}
-
-	// Extract provider keys
-	var providers []string
-	for _, provider := range configuredProviders {
-		providers = append(providers, provider["id"].(string))
-	}
-
-	// Filter by specific provider if requested
-	if filters.ProviderID != nil {
-		providers = []string{*filters.ProviderID}
-	}
-
-	var currentTotal, previousTotal int
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	for _, tenantID := range tenantIDs {
-		for _, provider := range providers {
-			stats, err := h.logger.GetPaymentStatsComparison(ctx, tenantID, provider, filters.Hours, filters.Hours)
-			if err != nil {
-				continue // Skip provider if error
-			}
-
-			if currentCount, ok := stats["current_total"].(int); ok {
-				currentTotal += currentCount
-			}
-			if previousCount, ok := stats["previous_total"].(int); ok {
-				previousTotal += previousCount
-			}
-		}
-	}
-
-	// Calculate percentage change
-	if previousTotal == 0 {
-		if currentTotal > 0 {
-			return fmt.Sprintf("+∞%% from previous %dh", filters.Hours)
-		}
-		return "No previous data"
-	}
-
-	change := ((float64(currentTotal) - float64(previousTotal)) / float64(previousTotal)) * 100
-
-	if change > 0 {
-		return fmt.Sprintf("+%.1f%% from previous %dh", change, filters.Hours)
-	} else if change < 0 {
-		return fmt.Sprintf("%.1f%% from previous %dh", change, filters.Hours)
-	} else {
-		return fmt.Sprintf("No change from previous %dh", filters.Hours)
-	}
-}
-
-// calculateSuccessRateChangeWithFilters calculates the percentage change in success rate from previous period
-func (h *AnalyticsHandler) calculateSuccessRateChangeWithFilters(filters AnalyticsFilters) string {
-	if h.logger == nil {
-		return "+0.8% from yesterday"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Get all providers or filter by specific provider
-	providers := []string{"iyzico", "stripe", "ozanpay", "paycell", "papara", "nkolay", "paytr", "payu"}
-	if filters.ProviderID != nil {
-		providers = []string{*filters.ProviderID}
-	}
-
-	var currentTotal, currentSuccess, previousTotal, previousSuccess int
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	for _, tenantID := range tenantIDs {
-		for _, provider := range providers {
-			stats, err := h.logger.GetPaymentStatsComparison(ctx, tenantID, provider, filters.Hours, filters.Hours)
-			if err != nil {
-				continue // Skip provider if error
-			}
-
-			if currentCount, ok := stats["current_total"].(int); ok {
-				currentTotal += currentCount
-			}
-			if currentSuccessCount, ok := stats["current_success"].(int); ok {
-				currentSuccess += currentSuccessCount
-			}
-			if previousCount, ok := stats["previous_total"].(int); ok {
-				previousTotal += previousCount
-			}
-			if previousSuccessCount, ok := stats["previous_success"].(int); ok {
-				previousSuccess += previousSuccessCount
-			}
-		}
-	}
-
-	// Calculate success rates
-	var currentRate, previousRate float64
-
-	if currentTotal > 0 {
-		currentRate = (float64(currentSuccess) / float64(currentTotal)) * 100
-	}
-
-	if previousTotal > 0 {
-		previousRate = (float64(previousSuccess) / float64(previousTotal)) * 100
-	} else {
-		if currentTotal > 0 {
-			return fmt.Sprintf("+%.1f%% (no previous data)", currentRate)
-		}
-		return "No data available"
-	}
-
-	// Calculate percentage point change (not percentage change)
-	change := currentRate - previousRate
-
-	if change > 0 {
-		return fmt.Sprintf("+%.1f%% from previous %dh", change, filters.Hours)
-	} else if change < 0 {
-		return fmt.Sprintf("%.1f%% from previous %dh", change, filters.Hours)
-	} else {
-		return fmt.Sprintf("No change from previous %dh", filters.Hours)
-	}
-}
-
-// calculateVolumeChangeWithFilters calculates the percentage change in payment volume from previous period
-func (h *AnalyticsHandler) calculateVolumeChangeWithFilters(filters AnalyticsFilters) string {
-	if h.logger == nil {
-		return "+18.2% from yesterday"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Get all providers or filter by specific provider
-	providers := []string{"iyzico", "stripe", "ozanpay", "paycell", "papara", "nkolay", "paytr", "payu"}
-	if filters.ProviderID != nil {
-		providers = []string{*filters.ProviderID}
-	}
-
-	var currentVolume, previousVolume float64
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	for _, tenantID := range tenantIDs {
-		for _, provider := range providers {
-			stats, err := h.logger.GetPaymentStatsComparison(ctx, tenantID, provider, filters.Hours, filters.Hours)
-			if err != nil {
-				continue // Skip provider if error
-			}
-
-			if currentVol, ok := stats["current_volume"].(float64); ok {
-				currentVolume += currentVol
-			}
-			if previousVol, ok := stats["previous_volume"].(float64); ok {
-				previousVolume += previousVol
-			}
-		}
-	}
-
-	// Calculate percentage change
-	if previousVolume == 0 {
-		if currentVolume > 0 {
-			return fmt.Sprintf("+∞%% from previous %dh", filters.Hours)
-		}
-		return "No previous data"
-	}
-
-	change := ((currentVolume - previousVolume) / previousVolume) * 100
-
-	if change > 0 {
-		return fmt.Sprintf("+%.1f%% from previous %dh", change, filters.Hours)
-	} else if change < 0 {
-		return fmt.Sprintf("%.1f%% from previous %dh", change, filters.Hours)
-	} else {
-		return fmt.Sprintf("No change from previous %dh", filters.Hours)
-	}
-}
-
-// calculateResponseTimeChangeWithFilters calculates the change in average response time from previous period
-func (h *AnalyticsHandler) calculateResponseTimeChangeWithFilters(filters AnalyticsFilters) string {
-	if h.logger == nil {
-		return "-15ms from yesterday"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Get all providers or filter by specific provider
-	providers := []string{"iyzico", "stripe", "ozanpay", "paycell", "papara", "nkolay", "paytr", "payu"}
-	if filters.ProviderID != nil {
-		providers = []string{*filters.ProviderID}
-	}
-
-	var currentSum, previousSum float64
-	var currentCount, previousCount int
-
-	// Get tenant IDs to process
-	var tenantIDs []int
-	if filters.TenantID != nil {
-		tenantIDs = []int{*filters.TenantID}
-	} else {
-		tenantIDs = h.getActiveTenants(ctx)
-	}
-
-	for _, tenantID := range tenantIDs {
-		for _, provider := range providers {
-			stats, err := h.logger.GetPaymentStatsComparison(ctx, tenantID, provider, filters.Hours, filters.Hours)
-			if err != nil {
-				continue // Skip provider if error
-			}
-
-			if currentProcessingMs, ok := stats["current_processing_ms"].(float64); ok && currentProcessingMs > 0 {
-				currentSum += currentProcessingMs
-				currentCount++
-			}
-			if previousProcessingMs, ok := stats["previous_processing_ms"].(float64); ok && previousProcessingMs > 0 {
-				previousSum += previousProcessingMs
-				previousCount++
-			}
-		}
-	}
-
-	// Calculate average response times
-	var currentAvg, previousAvg float64
-
-	if currentCount > 0 {
-		currentAvg = currentSum / float64(currentCount)
-	}
-
-	if previousCount > 0 {
-		previousAvg = previousSum / float64(previousCount)
-	} else {
-		if currentCount > 0 {
-			return fmt.Sprintf("%.0fms (no previous data)", currentAvg)
-		}
-		return "No data available"
-	}
-
-	// Calculate millisecond change
-	change := currentAvg - previousAvg
-
-	if change > 0 {
-		return fmt.Sprintf("+%.0fms from previous %dh", change, filters.Hours)
-	} else if change < 0 {
-		return fmt.Sprintf("%.0fms from previous %dh", change, filters.Hours)
-	} else {
-		return fmt.Sprintf("No change from previous %dh", filters.Hours)
-	}
 }
 
 // GetActiveProviders returns list of available providers
@@ -1276,11 +371,11 @@ func (h *AnalyticsHandler) SearchPaymentByID(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	var activities []*RecentActivity
-	var searchErr error
+	var activities []RecentActivity
 
 	if h.logger != nil {
-		activities, searchErr = h.searchPaymentInDatabase(ctx, finalTenantID, providerID, paymentID)
+		found, searchErr := h.logger.PaymentActivity(ctx, finalTenantID, providerID, paymentID)
+		activities = toRecentActivity(found)
 		if searchErr != nil {
 			logger.Warn("Failed to search payment", logger.LogContext{
 				TenantID: fmt.Sprintf("%d", finalTenantID),
@@ -1305,36 +400,268 @@ func (h *AnalyticsHandler) SearchPaymentByID(w http.ResponseWriter, r *http.Requ
 	response.Success(w, http.StatusOK, "Payment found successfully", activities)
 }
 
-// searchPaymentInDatabase searches for a payment in the specified provider table
-func (h *AnalyticsHandler) searchPaymentInDatabase(ctx context.Context, tenantID int, provider, paymentID string) ([]*RecentActivity, error) {
-	// Search in the provider table for the specific payment
-	payments, err := h.logger.SearchPaymentByID(ctx, tenantID, provider, paymentID)
+// dashboardHours is the period the dashboard and the provider cards cover; each is compared with the
+// same period before it.
+const dashboardHours = 24
+
+func (f AnalyticsFilters) paymentFilter() postgres.PaymentFilter {
+	filter := postgres.PaymentFilter{TenantID: f.TenantID}
+	if f.ProviderID != nil {
+		filter.Provider = *f.ProviderID
+	}
+	if f.Environment != nil {
+		filter.Environment = *f.Environment
+	}
+	return filter
+}
+
+func (f AnalyticsFilters) environmentLabel() string {
+	if f.Environment == nil {
+		return "all"
+	}
+	return *f.Environment
+}
+
+// periodTotals sums the providers of one dashboard period.
+type periodTotals struct {
+	total, successful, providers int
+	volume, avgMs                float64
+}
+
+func (t periodTotals) successRate() float64 { return percent(t.successful, t.total) }
+
+func (h *AnalyticsHandler) periodTotals(ctx context.Context, filter postgres.PaymentFilter, hoursAgo int) (periodTotals, error) {
+	var sum periodTotals
+	payments, err := h.logger.PaymentTotalsByProvider(ctx, filter, dashboardHours, hoursAgo)
+	if err != nil {
+		return sum, err
+	}
+	for _, p := range payments {
+		sum.total += p.Total
+		sum.successful += p.Successful
+		sum.volume += p.Volume
+		sum.providers++
+	}
+	times, err := h.logger.ResponseTimes(ctx, filter, dashboardHours, hoursAgo)
+	if err != nil {
+		return sum, err
+	}
+	requests := 0
+	for _, t := range times {
+		requests += t.Requests
+		sum.avgMs += t.AvgMs * float64(t.Requests)
+	}
+	if requests > 0 {
+		sum.avgMs /= float64(requests)
+	}
+	return sum, nil
+}
+
+// getRealDashboardStats counts the payments of the last day and compares them with the day before.
+func (h *AnalyticsHandler) getRealDashboardStats(ctx context.Context, filters AnalyticsFilters) (DashboardStats, error) {
+	filter := filters.paymentFilter()
+	current, err := h.periodTotals(ctx, filter, 0)
+	if err != nil {
+		return DashboardStats{}, err
+	}
+	previous, err := h.periodTotals(ctx, filter, dashboardHours)
+	if err != nil {
+		return DashboardStats{}, err
+	}
+	tenants, err := h.logger.ActiveTenants(ctx, filter, dashboardHours)
+	if err != nil {
+		return DashboardStats{}, err
+	}
+
+	return DashboardStats{
+		TotalPayments:       current.total,
+		SuccessRate:         round2(current.successRate()),
+		TotalVolume:         round2(current.volume),
+		AvgResponseTime:     round2(current.avgMs),
+		TotalPaymentsChange: percentChange(float64(current.total), float64(previous.total)),
+		SuccessRateChange:   successRateChange(current, previous),
+		TotalVolumeChange:   percentChange(current.volume, previous.volume),
+		AvgResponseChange:   responseTimeChange(current, previous),
+		ActiveTenants:       tenants,
+		ActiveProviders:     current.providers,
+		Environment:         filters.environmentLabel(),
+	}, nil
+}
+
+// getRealProviderStats reports the last day of every provider a tenant has configured.
+func (h *AnalyticsHandler) getRealProviderStats(ctx context.Context, filters AnalyticsFilters) ([]ProviderStats, error) {
+	configured, err := h.logger.GetActiveProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	payments, err := h.logger.PaymentTotalsByProvider(ctx, filters.paymentFilter(), dashboardHours, 0)
+	if err != nil {
+		return nil, err
+	}
+	times, err := h.logger.ResponseTimes(ctx, filters.paymentFilter(), dashboardHours, 0)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(payments) == 0 {
-		return nil, nil
-	}
-
-	var activities []*RecentActivity
-	for _, payment := range payments {
-		// Convert database result to RecentActivity
-		activity := &RecentActivity{
-			Type:     payment["type"].(string),
-			Provider: payment["provider"].(string),
-			Amount:   payment["amount"].(string),
-			Status:   payment["status"].(string),
-			Time:     payment["time"].(string),
-			ID:       payment["id"].(string),
-			TenantID: fmt.Sprintf("%d", payment["tenant_id"].(int)),
-			Env:      payment["env"].(string),
-			Request:  payment["request"].(string),
-			Response: payment["response"].(string),
-			Endpoint: payment["endpoint"].(string),
+	stats := []ProviderStats{}
+	for _, provider := range configured {
+		key := provider["id"].(string)
+		if filters.ProviderID != nil && *filters.ProviderID != key {
+			continue
 		}
-		activities = append(activities, activity)
+		totals, took := payments[key], times[key].AvgMs
+		status := "offline"
+		switch {
+		case took > slowProviderMs:
+			status = "degraded"
+		case totals.Total > 0:
+			status = "online"
+		}
+		stats = append(stats, ProviderStats{
+			Name:         provider["name"].(string),
+			Status:       status,
+			ResponseTime: fmt.Sprintf("%.0fms", took),
+			Transactions: totals.Total,
+			SuccessRate:  round2(percent(totals.Successful, totals.Total)),
+			Environment:  filters.environmentLabel(),
+			TenantCount:  provider["tenant_count"].(int),
+		})
 	}
+	return stats, nil
+}
 
-	return activities, nil
+// slowProviderMs is the average response time above which a provider is shown as degraded.
+const slowProviderMs = 400
+
+// getRealRecentActivity reads the newest logged requests in the caller's scope.
+func (h *AnalyticsHandler) getRealRecentActivity(ctx context.Context, filters AnalyticsFilters, limit int) ([]RecentActivity, error) {
+	found, err := h.logger.RecentActivity(ctx, filters.paymentFilter(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return toRecentActivity(found), nil
+}
+
+func toRecentActivity(found []postgres.Activity) []RecentActivity {
+	out := make([]RecentActivity, 0, len(found))
+	for _, a := range found {
+		kind := "payment"
+		if a.Refund {
+			kind = "refund"
+		}
+		age := fmt.Sprintf("%.0fm ago", a.Age.Minutes())
+		if a.Age >= time.Hour {
+			age = fmt.Sprintf("%.0fh ago", a.Age.Hours())
+		}
+		out = append(out, RecentActivity{
+			Type:     kind,
+			Provider: cases.Title(language.English).String(a.Provider),
+			Amount:   fmt.Sprintf("₺%.2f", a.Amount),
+			Status:   a.Outcome,
+			Time:     age,
+			ID:       a.PaymentID,
+			TenantID: strconv.Itoa(a.TenantID),
+			Env:      a.Environment,
+			Request:  a.Request,
+			Response: a.Response,
+			Endpoint: a.Endpoint,
+		})
+	}
+	return out
+}
+
+// GetPaymentTrends returns a month's payments per day for the chart
+func (h *AnalyticsHandler) GetPaymentTrends(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	filters := h.parseAnalyticsFilters(r)
+	var days map[int]postgres.DayTotals
+	if h.logger != nil {
+		var err error
+		if days, err = h.logger.DailyPayments(ctx, filters.paymentFilter(), filters.Year, time.Month(filters.Month)); err != nil {
+			logger.Warn("Failed to get real payment trends", logger.LogContext{
+				TenantID: fmt.Sprintf("%v", filters.TenantID),
+				Fields: map[string]any{
+					"error":   err.Error(),
+					"filters": filters,
+				},
+			})
+		}
+	}
+	response.Success(w, http.StatusOK, "Payment trends retrieved successfully", monthChart(filters.Year, time.Month(filters.Month), days))
+}
+
+// monthChart lays the days out for Chart.js; a day without payments is a zero.
+func monthChart(year int, month time.Month, days map[int]postgres.DayTotals) map[string]any {
+	first := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
+	n := first.AddDate(0, 1, -1).Day()
+	labels, volume := make([]string, n), make([]float64, n)
+	successful, failed := make([]int, n), make([]int, n)
+	for i := range n {
+		d := days[i+1]
+		labels[i] = first.AddDate(0, 0, i).Format("Jan 2")
+		successful[i], failed[i], volume[i] = d.Successful, d.Failed, d.Volume
+	}
+	dataset := func(label string, data []int, border, background string) map[string]any {
+		return map[string]any{"label": label, "data": data, "borderColor": border, "backgroundColor": background}
+	}
+	return map[string]any{
+		"labels": labels,
+		"datasets": []map[string]any{
+			dataset("Successful Payments", successful, "#10B981", "rgba(16, 185, 129, 0.1)"),
+			dataset("Failed Payments", failed, "#EF4444", "rgba(239, 68, 68, 0.1)"),
+		},
+		"volume": volume,
+	}
+}
+
+func percent(part, whole int) float64 {
+	if whole == 0 {
+		return 0
+	}
+	return float64(part) / float64(whole) * 100
+}
+
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+// percentChange words how a value moved against the previous period.
+func percentChange(current, previous float64) string {
+	if previous == 0 {
+		if current > 0 {
+			return fmt.Sprintf("+∞%% from previous %dh", dashboardHours)
+		}
+		return "No previous data"
+	}
+	return changeText((current-previous)/previous*100, "%+.1f%%")
+}
+
+// successRateChange is in percentage points.
+func successRateChange(current, previous periodTotals) string {
+	switch {
+	case previous.total > 0:
+		return changeText(current.successRate()-previous.successRate(), "%+.1f%%")
+	case current.total > 0:
+		return fmt.Sprintf("+%.1f%% (no previous data)", current.successRate())
+	default:
+		return "No data available"
+	}
+}
+
+func responseTimeChange(current, previous periodTotals) string {
+	switch {
+	case previous.avgMs > 0:
+		return changeText(current.avgMs-previous.avgMs, "%+.0fms")
+	case current.avgMs > 0:
+		return fmt.Sprintf("%.0fms (no previous data)", current.avgMs)
+	default:
+		return "No data available"
+	}
+}
+
+func changeText(change float64, format string) string {
+	if change == 0 {
+		return fmt.Sprintf("No change from previous %dh", dashboardHours)
+	}
+	return fmt.Sprintf(format+" from previous %dh", change, dashboardHours)
 }

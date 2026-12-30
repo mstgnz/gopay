@@ -38,7 +38,7 @@ func Routes(r chi.Router, postgresLogger *postgres.Logger, paymentService *provi
 
 	// Hosted checkout and marketplace: optional capabilities, like card storage.
 	capabilityLogger := provider.NewDBPaymentLogger(config.App().DB)
-	checkoutHandler := handler.NewCheckoutHandler(provider.NewCheckoutService(capabilityLogger), validator)
+	checkoutHandler := handler.NewCheckoutHandler(provider.NewCheckoutService(capabilityLogger, provider.NewPaymentStore(config.App().DB.DB)), validator)
 	marketplaceHandler := handler.NewMarketplaceHandler(provider.NewMarketplaceService(capabilityLogger), validator)
 
 	// Initialize provider-specific logger for logs handler

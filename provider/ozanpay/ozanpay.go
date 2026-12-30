@@ -202,7 +202,7 @@ func (p *OzanPayProvider) GetPaymentStatus(ctx context.Context, request provider
 // CancelPayment cancels a payment using OzanPay's cancel endpoint
 func (p *OzanPayProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("ozanpay: paymentID is required")
+		return nil, provider.NotSent(errors.New("ozanpay: paymentID is required"))
 	}
 
 	// Prepare cancel request according to documentation
@@ -252,7 +252,7 @@ func (p *OzanPayProvider) CancelPayment(ctx context.Context, request provider.Ca
 func (p *OzanPayProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	now := time.Now()
 	if request.PaymentID == "" {
-		return nil, errors.New("ozanpay: paymentID is required for refund")
+		return nil, provider.NotSent(errors.New("ozanpay: paymentID is required for refund"))
 	}
 
 	// Prepare refund request data according to documentation

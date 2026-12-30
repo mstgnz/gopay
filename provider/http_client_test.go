@@ -75,8 +75,8 @@ func TestSendWithoutAnAnswerIsNotUnreachable(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if err := sendTestRequest(ctx, silent.URL); err == nil || errors.Is(err, ErrProviderUnreachable) {
-		t.Fatalf("err = %v, want a failure that is not ErrProviderUnreachable", err)
+	if err := sendTestRequest(ctx, silent.URL); err == nil || errors.Is(err, ErrProviderUnreachable) || errors.Is(err, ErrNotSent) {
+		t.Fatalf("err = %v, want a failure that is neither ErrProviderUnreachable nor ErrNotSent", err)
 	}
 }
 
@@ -95,8 +95,8 @@ func TestSendFailingBeforeAnyAttemptIsNotUnreachable(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := sendTestRequestWithHeaders(tc.ctx, "http://"+closedAddr(t), tc.headers); err == nil || errors.Is(err, ErrProviderUnreachable) {
-				t.Fatalf("err = %v, want a failure that is not ErrProviderUnreachable", err)
+			if err := sendTestRequestWithHeaders(tc.ctx, "http://"+closedAddr(t), tc.headers); !errors.Is(err, ErrNotSent) || errors.Is(err, ErrProviderUnreachable) {
+				t.Fatalf("err = %v, want ErrNotSent and not ErrProviderUnreachable", err)
 			}
 		})
 	}

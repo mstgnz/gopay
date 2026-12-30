@@ -405,71 +405,6 @@ func BenchmarkAnalyticsHandler_GetRecentActivity(b *testing.B) {
 	}
 }
 
-func TestAnalyticsHandler_CalculationFunctions(t *testing.T) {
-	// Test with nil logger (fallback behavior)
-	handler := NewAnalyticsHandler(nil)
-
-	tests := []struct {
-		name     string
-		hours    int
-		expected string
-	}{
-		{
-			name:     "payment change calculation",
-			hours:    24,
-			expected: "+12.5% from yesterday", // Default fallback value
-		},
-		{
-			name:     "success rate change calculation",
-			hours:    24,
-			expected: "+0.8% from yesterday", // Default fallback value
-		},
-		{
-			name:     "volume change calculation",
-			hours:    24,
-			expected: "+18.2% from yesterday", // Default fallback value
-		},
-		{
-			name:     "response time change calculation",
-			hours:    24,
-			expected: "-15ms from yesterday", // Default fallback value
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tenantID := 0
-			filters := AnalyticsFilters{
-				TenantID: &tenantID,
-				Hours:    tt.hours,
-			}
-
-			switch tt.name {
-			case "payment change calculation":
-				result := handler.calculatePaymentChangeWithFilters(filters)
-				if result != tt.expected {
-					t.Errorf("calculatePaymentChangeWithFilters: expected %s, got %s", tt.expected, result)
-				}
-			case "success rate change calculation":
-				result := handler.calculateSuccessRateChangeWithFilters(filters)
-				if result != tt.expected {
-					t.Errorf("calculateSuccessRateChangeWithFilters: expected %s, got %s", tt.expected, result)
-				}
-			case "volume change calculation":
-				result := handler.calculateVolumeChangeWithFilters(filters)
-				if result != tt.expected {
-					t.Errorf("calculateVolumeChangeWithFilters: expected %s, got %s", tt.expected, result)
-				}
-			case "response time change calculation":
-				result := handler.calculateResponseTimeChangeWithFilters(filters)
-				if result != tt.expected {
-					t.Errorf("calculateResponseTimeChangeWithFilters: expected %s, got %s", tt.expected, result)
-				}
-			}
-		})
-	}
-}
-
 // Test edge cases and error handling for better coverage
 func TestAnalyticsHandler_EdgeCases(t *testing.T) {
 	handler := NewAnalyticsHandler(nil)
@@ -620,92 +555,40 @@ func TestAnalyticsHandler_RealDataFunctions(t *testing.T) {
 	})
 }
 
-// Test calculation functions with comprehensive edge cases
-func TestAnalyticsHandler_CalculationFunctionsEdgeCases(t *testing.T) {
-	// Test with nil logger (fallback values)
-	t.Run("calculation functions with nil logger", func(t *testing.T) {
-		handler := NewAnalyticsHandler(nil)
-		tenantID := 0
-		filters := AnalyticsFilters{
-			TenantID: &tenantID,
-			Hours:    24,
+func TestChangeText(t *testing.T) {
+	for _, tc := range []struct {
+		current, previous float64
+		want              string
+	}{
+		{0, 0, "No previous data"},
+		{5, 0, "+∞% from previous 24h"},
+		{15, 10, "+50.0% from previous 24h"},
+		{5, 10, "-50.0% from previous 24h"},
+		{10, 10, "No change from previous 24h"},
+	} {
+		if got := percentChange(tc.current, tc.previous); got != tc.want {
+			t.Errorf("percentChange(%v, %v) = %q, want %q", tc.current, tc.previous, got, tc.want)
 		}
+	}
 
-		paymentChange := handler.calculatePaymentChangeWithFilters(filters)
-		successRateChange := handler.calculateSuccessRateChangeWithFilters(filters)
-		volumeChange := handler.calculateVolumeChangeWithFilters(filters)
-		responseTimeChange := handler.calculateResponseTimeChangeWithFilters(filters)
-
-		// With nil logger, these should return fixed fallback values
-		if paymentChange != "+12.5% from yesterday" {
-			t.Errorf("Expected '+12.5%% from yesterday', got '%s'", paymentChange)
+	day := func(total, successful int, ms float64) periodTotals {
+		return periodTotals{total: total, successful: successful, avgMs: ms}
+	}
+	for _, tc := range []struct {
+		current, previous periodTotals
+		rate, ms          string
+	}{
+		{day(0, 0, 0), day(0, 0, 0), "No data available", "No data available"},
+		{day(4, 3, 120), day(0, 0, 0), "+75.0% (no previous data)", "120ms (no previous data)"},
+		{day(4, 3, 120), day(4, 2, 100), "+25.0% from previous 24h", "+20ms from previous 24h"},
+		{day(4, 1, 80), day(4, 2, 100), "-25.0% from previous 24h", "-20ms from previous 24h"},
+		{day(4, 2, 100), day(8, 4, 100), "No change from previous 24h", "No change from previous 24h"},
+	} {
+		if got := successRateChange(tc.current, tc.previous); got != tc.rate {
+			t.Errorf("success rate change %q, want %q", got, tc.rate)
 		}
-		if successRateChange != "+0.8% from yesterday" {
-			t.Errorf("Expected '+0.8%% from yesterday', got '%s'", successRateChange)
+		if got := responseTimeChange(tc.current, tc.previous); got != tc.ms {
+			t.Errorf("response time change %q, want %q", got, tc.ms)
 		}
-		if volumeChange != "+18.2% from yesterday" {
-			t.Errorf("Expected '+18.2%% from yesterday', got '%s'", volumeChange)
-		}
-		if responseTimeChange != "-15ms from yesterday" {
-			t.Errorf("Expected '-15ms from yesterday', got '%s'", responseTimeChange)
-		}
-	})
-
-	// Test calculation functions with different hours values (should not affect output with nil logger)
-	t.Run("calculation functions with different hours (nil logger)", func(t *testing.T) {
-		handler := NewAnalyticsHandler(nil)
-
-		testCases := []int{0, 1, 6, 12, 24, 48, 72, 168}
-
-		for _, hours := range testCases {
-			tenantID := 0
-			filters := AnalyticsFilters{TenantID: &tenantID, Hours: hours}
-			paymentChange := handler.calculatePaymentChangeWithFilters(filters)
-			successRateChange := handler.calculateSuccessRateChangeWithFilters(filters)
-			volumeChange := handler.calculateVolumeChangeWithFilters(filters)
-			responseTimeChange := handler.calculateResponseTimeChangeWithFilters(filters)
-
-			// With nil logger, hours parameter should not affect the output
-			if paymentChange != "+12.5% from yesterday" {
-				t.Errorf("For hours=%d, expected '+12.5%% from yesterday', got '%s'", hours, paymentChange)
-			}
-			if successRateChange != "+0.8% from yesterday" {
-				t.Errorf("For hours=%d, expected '+0.8%% from yesterday', got '%s'", hours, successRateChange)
-			}
-			if volumeChange != "+18.2% from yesterday" {
-				t.Errorf("For hours=%d, expected '+18.2%% from yesterday', got '%s'", hours, volumeChange)
-			}
-			if responseTimeChange != "-15ms from yesterday" {
-				t.Errorf("For hours=%d, expected '-15ms from yesterday', got '%s'", hours, responseTimeChange)
-			}
-		}
-	})
-
-	// Test that calculation functions are deterministic with nil logger
-	t.Run("calculation functions deterministic with nil logger", func(t *testing.T) {
-		handler := NewAnalyticsHandler(nil)
-
-		// Call multiple times and ensure consistent results
-		for i := 0; i < 5; i++ {
-			tenantID := 0
-			filters := AnalyticsFilters{TenantID: &tenantID, Hours: 24}
-			paymentChange := handler.calculatePaymentChangeWithFilters(filters)
-			successRateChange := handler.calculateSuccessRateChangeWithFilters(filters)
-			volumeChange := handler.calculateVolumeChangeWithFilters(filters)
-			responseTimeChange := handler.calculateResponseTimeChangeWithFilters(filters)
-
-			if paymentChange != "+12.5% from yesterday" {
-				t.Errorf("Payment change should be consistent, got '%s'", paymentChange)
-			}
-			if successRateChange != "+0.8% from yesterday" {
-				t.Errorf("Success rate change should be consistent, got '%s'", successRateChange)
-			}
-			if volumeChange != "+18.2% from yesterday" {
-				t.Errorf("Volume change should be consistent, got '%s'", volumeChange)
-			}
-			if responseTimeChange != "-15ms from yesterday" {
-				t.Errorf("Response time change should be consistent, got '%s'", responseTimeChange)
-			}
-		}
-	})
+	}
 }

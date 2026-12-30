@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -115,6 +116,11 @@ func (c *client) do(ctx context.Context, method, path string, in, out any) error
 	req.Header.Set("Authorization", authorization(c.apiKey, c.secretKey, rnd, path, body))
 
 	res, err := c.http.Do(req)
+	var dial *net.OpError
+	if errors.As(err, &dial) && dial.Op == "dial" {
+		// Still "unavailable" for the caller; unreachable adds that nothing was sent.
+		return fmt.Errorf("%w: %w", provider.ErrProviderUnreachable, unavailable("%s %s: %v", method, path, err))
+	}
 	if err != nil {
 		return unavailable("%s %s: %v", method, path, err)
 	}

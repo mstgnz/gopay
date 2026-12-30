@@ -153,7 +153,7 @@ func (p *IyzicoProvider) GetPaymentStatus(ctx context.Context, r provider.GetPay
 // CancelPayment serves the common cancel route. It sends no IP: the common request has none.
 func (p *IyzicoProvider) CancelPayment(ctx context.Context, r provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if r.PaymentID == "" {
-		return nil, errors.New("iyzico: paymentId is required")
+		return nil, provider.NotSent(errors.New("iyzico: paymentId is required"))
 	}
 	body := map[string]string{"locale": defaultLocale, "conversationId": conversationID(r.ConversationID), "paymentId": r.PaymentID}
 
@@ -161,7 +161,7 @@ func (p *IyzicoProvider) CancelPayment(ctx context.Context, r provider.CancelReq
 	err := p.client.do(ctx, http.MethodPost, pathCancel, body, &a)
 	var refusal *provider.ProviderRefusal
 	if errors.As(err, &refusal) {
-		return &provider.PaymentResponse{Success: false, PaymentID: r.PaymentID, ErrorCode: refusal.Code, Message: refusal.Message}, nil
+		return &provider.PaymentResponse{Success: false, PaymentID: r.PaymentID, ErrorCode: refusal.Code, Message: refusal.Message, Declined: true}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -175,10 +175,10 @@ func (p *IyzicoProvider) CancelPayment(ctx context.Context, r provider.CancelReq
 // amount; exact refunds go through POST /v1/payments/iyzico/checkout/refund.
 func (p *IyzicoProvider) RefundPayment(ctx context.Context, r provider.RefundRequest) (*provider.RefundResponse, error) {
 	if r.PaymentID == "" {
-		return nil, errors.New("iyzico: paymentId (the item's paymentTransactionId) is required")
+		return nil, provider.NotSent(errors.New("iyzico: paymentId (the item's paymentTransactionId) is required"))
 	}
 	if r.RefundAmount <= 0 {
-		return nil, errors.New("iyzico: refundAmount must be greater than 0")
+		return nil, provider.NotSent(errors.New("iyzico: refundAmount must be greater than 0"))
 	}
 	body := map[string]string{"locale": defaultLocale, "conversationId": conversationID(r.ConversationID),
 		"paymentTransactionId": r.PaymentID, "price": fmt.Sprintf("%.2f", r.RefundAmount),
@@ -188,7 +188,7 @@ func (p *IyzicoProvider) RefundPayment(ctx context.Context, r provider.RefundReq
 	err := p.client.do(ctx, http.MethodPost, pathRefund, body, &a)
 	var refusal *provider.ProviderRefusal
 	if errors.As(err, &refusal) {
-		return &provider.RefundResponse{Success: false, PaymentID: r.PaymentID, ErrorCode: refusal.Code, Message: refusal.Message}, nil
+		return &provider.RefundResponse{Success: false, PaymentID: r.PaymentID, ErrorCode: refusal.Code, Message: refusal.Message, Declined: true}, nil
 	}
 	if err != nil {
 		return nil, err

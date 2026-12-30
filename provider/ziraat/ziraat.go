@@ -277,13 +277,13 @@ func (p *ZiraatProvider) GetPaymentStatus(ctx context.Context, request provider.
 // CancelPayment cancels a payment
 func (p *ZiraatProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("ziraat: paymentID is required")
+		return nil, provider.NotSent(errors.New("ziraat: paymentID is required"))
 	}
 
 	// Get original order ID from log
 	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "ziraat", request.PaymentID, "orderId")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err))
 	}
 
 	// Prepare cancel request
@@ -298,17 +298,17 @@ func (p *ZiraatProvider) CancelPayment(ctx context.Context, request provider.Can
 // RefundPayment issues a refund for a payment
 func (p *ZiraatProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("ziraat: paymentID is required for refund")
+		return nil, provider.NotSent(errors.New("ziraat: paymentID is required for refund"))
 	}
 
 	if request.RefundAmount <= 0 {
-		return nil, errors.New("ziraat: refund amount must be greater than 0")
+		return nil, provider.NotSent(errors.New("ziraat: refund amount must be greater than 0"))
 	}
 
 	// Get original order ID from log
 	originalOrderId, err := provider.GetProviderRequestFromLogWithPaymentID(p.tenantID, "ziraat", request.PaymentID, "orderId")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get order ID: %s %w", request.PaymentID, err))
 	}
 
 	// Prepare refund request

@@ -451,7 +451,7 @@ CREATE TABLE "public"."payments" (
     "provider_id" int2 NOT NULL,
     "environment" text NOT NULL CHECK (environment = ANY (ARRAY['sandbox'::text, 'production'::text])),
     "channel" text NOT NULL CHECK (channel = ANY (ARRAY['card'::text, 'card_3d'::text, 'saved_card'::text, 'saved_card_3d'::text])),
-    -- The consumer's own id for the payment: PaymentRequest.id, or conversationId for saved cards.
+    -- The consumer's own id for the payment: PaymentRequest.id, else referenceId, else conversationId.
     "consumer_reference" text,
     -- The paymentId the consumer holds; set from the provider's answer. Not unique: some providers
     -- reuse the consumer's id, so lookups take the newest row.
@@ -476,6 +476,8 @@ ALTER TABLE "public"."payments" ADD FOREIGN KEY ("provider_id") REFERENCES "publ
 CREATE INDEX payments_lookup ON public.payments USING btree (tenant_id, provider_id, environment, provider_payment_id, id);
 -- Serves FindPaymentByStartLog (3D callbacks); a log id starts one payment only.
 CREATE UNIQUE INDEX payments_start_log ON public.payments USING btree (provider_id, start_log_id) WHERE (start_log_id IS NOT NULL);
+-- One start in progress per consumer reference, whichever provider: a second one fails on this index.
+CREATE UNIQUE INDEX payments_start_open ON public.payments USING btree (tenant_id, environment, consumer_reference) WHERE (status = 'initiated'::text);
 -- Serves the provider_id FK (payments_lookup leads with tenant_id).
 CREATE INDEX payments_provider ON public.payments USING btree (provider_id);
 
@@ -501,20 +503,37 @@ CREATE INDEX payment_events_payment ON public.payment_events USING btree (paymen
 -- the payment until the provider's own record settles it.
 CREATE TABLE "public"."payment_operations" (
     "id" int8 GENERATED ALWAYS AS IDENTITY,
-    "payment_id" int8 NOT NULL,
+    -- NULL for a hosted-checkout payment or one started before the payments table.
+    "payment_id" int8,
+    -- What the operation is on: the id the consumer sent, for that tenant, provider and environment.
+    "tenant_id" int4,
+    "provider_id" int2,
+    "environment" text CHECK (environment = ANY (ARRAY['sandbox'::text, 'production'::text])),
+    "reference" text,
     "kind" text NOT NULL CHECK (kind = ANY (ARRAY['cancel'::text, 'refund'::text])),
     -- NULL for a cancel and for a full refund.
     "amount" numeric(15,2) CHECK (amount > (0)::numeric),
     "outcome" text NOT NULL CHECK (outcome = ANY (ARRAY['pending'::text, 'succeeded'::text, 'refused'::text, 'unknown'::text])),
+    -- The bank's refund total in minor units, read just before a refund was sent; NULL when not read.
+    "refunded_before_minor" int8 CHECK (refunded_before_minor >= 0),
     -- id of the operation's row in the provider's log table.
     "log_id" int8,
     "created_at" timestamptz NOT NULL DEFAULT now(),
     "updated_at" timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY ("id"),
-    CHECK ((kind = 'refund'::text) OR (amount IS NULL))
+    CHECK ((kind = 'refund'::text) OR (amount IS NULL)),
+    CONSTRAINT "payment_operations_target" CHECK ((payment_id IS NOT NULL) OR ((tenant_id IS NOT NULL) AND (provider_id IS NOT NULL) AND (environment IS NOT NULL) AND (reference IS NOT NULL)))
 );
 ALTER TABLE "public"."payment_operations" ADD FOREIGN KEY ("payment_id") REFERENCES "public"."payments"("id") ON DELETE RESTRICT;
 -- One open operation per payment: a second concurrent cancel or refund fails on this index.
 CREATE UNIQUE INDEX payment_operations_open ON public.payment_operations USING btree (payment_id) WHERE (outcome = ANY (ARRAY['pending'::text, 'unknown'::text]));
 -- Serves the FK and the succeeded-refund total.
 CREATE INDEX payment_operations_payment ON public.payment_operations USING btree (payment_id, id);
+ALTER TABLE "public"."payment_operations" ADD FOREIGN KEY ("tenant_id") REFERENCES "public"."tenants"("id") ON DELETE RESTRICT;
+ALTER TABLE "public"."payment_operations" ADD FOREIGN KEY ("provider_id") REFERENCES "public"."providers"("id") ON DELETE RESTRICT;
+-- The same rule by reference, for operations without a payments row.
+CREATE UNIQUE INDEX payment_operations_open_reference ON public.payment_operations USING btree (tenant_id, provider_id, environment, reference) WHERE (outcome = ANY (ARRAY['pending'::text, 'unknown'::text]));
+-- Serves the tenant FK, and the open-operation lookup and refund total by reference.
+CREATE INDEX payment_operations_reference ON public.payment_operations USING btree (tenant_id, provider_id, environment, reference, id);
+-- Serves the provider_id FK.
+CREATE INDEX payment_operations_provider ON public.payment_operations USING btree (provider_id);

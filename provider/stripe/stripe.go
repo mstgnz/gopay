@@ -183,7 +183,7 @@ func (p *StripeProvider) GetPaymentStatus(ctx context.Context, request provider.
 // CancelPayment cancels a payment
 func (p *StripeProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("stripe: paymentID is required")
+		return nil, provider.NotSent(errors.New("stripe: paymentID is required"))
 	}
 
 	params := &stripe.PaymentIntentCancelParams{
@@ -201,7 +201,7 @@ func (p *StripeProvider) CancelPayment(ctx context.Context, request provider.Can
 // RefundPayment issues a refund for a payment
 func (p *StripeProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("stripe: paymentID is required for refund")
+		return nil, provider.NotSent(errors.New("stripe: paymentID is required for refund"))
 	}
 
 	params := &stripe.RefundCreateParams{

@@ -356,6 +356,24 @@ if(($_POST['success'] ?? '') === 'true') {
 - **Status Tracking**: Real-time payment status monitoring
 - **Cancellations**: Payment cancellation support
 
+#### Duplicate protection
+
+The same rules hold for every provider, and the locks live in the database, so they hold across replicas.
+
+- **Payment start**: while a start waits for its provider, a second one with the same reference (`id`, else
+  `referenceId`, else `conversationId`), at any provider, answers `409` with `errorCode` `PAYMENT_IN_PROGRESS`. That
+  second request sent nothing, but the first one may still charge. A start that ended, whatever its result, does not
+  block a new attempt. A request without a reference cannot be locked.
+- **Cancel and refund**: one at a time per payment, recorded before it is sent (an iyzico item refund and a cancel lock
+  separately). When the provider's answer is lost, the next one is not sent (`409`) until the outcome is known. GoPay
+  reads it from the bank for Paycell and Yapı Kredi when it could also read the bank's refund total before the refund.
+  In every other case an operator checks the provider's panel and closes the row in `payment_operations`: `outcome`
+  `succeeded` when the money went back, `refused` when it did not.
+- **Failed cancel or refund**: `503` means it was not sent and the `error` says why; the payment is free for another
+  attempt. `500` (`502` on the hosted checkout routes) means the outcome is unknown.
+- **Not covered**: a repeated refund after GoPay recorded a success is a new refund, because partial refunds of the same
+  amount are allowed.
+
 ### Monitoring & Analytics
 
 - **Real-Time Dashboard**: Payment statistics and performance metrics

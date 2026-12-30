@@ -316,15 +316,20 @@ func (p *YapiKrediProvider) statusWithoutRecord(ctx context.Context, paymentID s
 	}
 }
 
+// definiteRefusals are the bank codes known to leave a sale as it was: the day is closed (0211), a
+// refunded sale cannot be cancelled (0218), the sale is not settled yet (0411). Any other code is
+// settled from the agreement rows.
+var definiteRefusals = map[string]bool{"0211": true, "0218": true, "0411": true}
+
 // CancelPayment reverses a sale on the day it was made.
 func (p *YapiKrediProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	p.logID = request.LogID
 	view, err := p.agreement(ctx, request.PaymentID)
 	if err != nil {
-		return nil, err
+		return nil, provider.NotSent(err)
 	}
 	if !view.found {
-		return nil, fmt.Errorf("yapikredi: the bank has no record of %s", request.PaymentID)
+		return nil, provider.NotSent(fmt.Errorf("yapikredi: the bank has no record of %s", request.PaymentID))
 	}
 
 	out := &provider.PaymentResponse{PaymentID: request.PaymentID, Status: view.status, SystemTime: timePtr(p.now())}
@@ -335,6 +340,7 @@ func (p *YapiKrediProvider) CancelPayment(ctx context.Context, request provider.
 	case provider.StatusSuccessful:
 	default:
 		out.ErrorCode, out.Message = errCodeNotCancellable, "Payment is "+string(view.status)+", it cannot be cancelled"
+		out.Declined = true
 		return out, nil
 	}
 
@@ -352,6 +358,7 @@ func (p *YapiKrediProvider) CancelPayment(ctx context.Context, request provider.
 	}
 	// 0211: the day is closed, a refund is needed. The sale still stands.
 	out.ErrorCode, out.Message = resp.RespCode, failureText(resp.RespText, "Cancel failed")
+	out.Declined = definiteRefusals[resp.RespCode]
 	return out, nil
 }
 
@@ -360,26 +367,27 @@ func (p *YapiKrediProvider) RefundPayment(ctx context.Context, request provider.
 	p.logID = request.LogID
 	if request.Currency != "" {
 		if _, err := posnetCurrency(request.Currency); err != nil {
-			return nil, fmt.Errorf("yapikredi: %w", err)
+			return nil, provider.NotSent(fmt.Errorf("yapikredi: %w", err))
 		}
 	}
 	amount, err := kurus(request.RefundAmount)
 	if err != nil {
-		return nil, fmt.Errorf("yapikredi: refund %w", err)
+		return nil, provider.NotSent(fmt.Errorf("yapikredi: refund %w", err))
 	}
 
 	view, err := p.agreement(ctx, request.PaymentID)
 	if err != nil {
-		return nil, err
+		return nil, provider.NotSent(err)
 	}
 	if !view.found {
-		return nil, fmt.Errorf("yapikredi: the bank has no record of %s", request.PaymentID)
+		return nil, provider.NotSent(fmt.Errorf("yapikredi: the bank has no record of %s", request.PaymentID))
 	}
 
 	out := &provider.RefundResponse{PaymentID: request.PaymentID, RefundAmount: request.RefundAmount, SystemTime: timePtr(p.now())}
 	if view.status != provider.StatusSuccessful && view.status != provider.StatusRefunded {
 		out.Status, out.ErrorCode = "failed", errCodeNotRefundable
 		out.Message = "Payment is " + string(view.status) + ", it cannot be refunded"
+		out.Declined = true
 		return out, nil
 	}
 
@@ -399,6 +407,7 @@ func (p *YapiKrediProvider) RefundPayment(ctx context.Context, request provider.
 	}
 	// 0411: the sale is not settled yet, a same-day cancel is needed.
 	out.Status, out.ErrorCode, out.Message = "failed", resp.RespCode, failureText(resp.RespText, "Refund failed")
+	out.Declined = definiteRefusals[resp.RespCode]
 	return out, nil
 }
 

@@ -17,7 +17,7 @@ func insertTestPayment(t *testing.T, store *SQLPaymentStore, tenantID int, logID
 	t.Helper()
 	id, err := store.InsertPayment(context.Background(), NewPaymentRecord{
 		TenantID: tenantID, Provider: "paycell", Environment: "sandbox", Channel: ChannelCard3D,
-		ConsumerReference: "c-1", Amount: 12.34, Currency: "TRY", Installment: 1, StartLogID: logID,
+		ConsumerReference: fmt.Sprintf("c-%d", uniqueLogID()), Amount: 12.34, Currency: "TRY", Installment: 1, StartLogID: logID,
 	})
 	if err != nil {
 		t.Fatalf("InsertPayment: %v", err)

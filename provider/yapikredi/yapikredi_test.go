@@ -861,10 +861,12 @@ func TestCancelPayment(t *testing.T) {
 		status   provider.PaymentStatus
 		code     string
 		reversed bool
+		unknown  bool // refused, but whether the bank acted is not certain
 		wantErr  bool
 	}{
 		{name: "cancelled", rows: paid, opStatus: 200, opBody: `<approved>1</approved><hostlogkey>REVKEY</hostlogkey>`, success: true, status: provider.StatusCancelled, reversed: true},
 		{name: "day closed", rows: paid, opStatus: 200, opBody: `<approved>0</approved><respCode>0211</respCode><respText>GRUP KAPAMA YAPILMIS</respText>`, status: provider.StatusSuccessful, code: "0211", reversed: true},
+		{name: "a code whose effect is not known", rows: paid, opStatus: 200, opBody: `<approved>0</approved><respCode>0999</respCode>`, status: provider.StatusSuccessful, code: "0999", reversed: true, unknown: true},
 		{name: "already cancelled", rows: []string{row("Sale", "1", "SALEKEY"), row("Sale_Reverse", "1", "R")}, success: true, status: provider.StatusCancelled},
 		{name: "already cancelled, sale row turned", rows: []string{row("Sale_Reverse", "0", "SALEKEY")}, success: true, status: provider.StatusCancelled},
 		{name: "refunded", rows: []string{row("Sale", "1", "SALEKEY"), row("Return", "1", "R")}, status: provider.StatusRefunded, code: errCodeNotCancellable},
@@ -886,13 +888,16 @@ func TestCancelPayment(t *testing.T) {
 				t.Errorf("reverse sent = %d, want %v", reverses, tc.reversed)
 			}
 			if tc.wantErr {
-				if err == nil {
-					t.Errorf("want an error, got %+v", resp)
+				if err == nil || errors.Is(err, provider.ErrNotSent) == tc.reversed || errors.Is(err, provider.ErrProviderUnreachable) {
+					t.Errorf("sent %v, got %+v, %v", tc.reversed, resp, err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("CancelPayment: %v", err)
+			}
+			if want := !tc.success && !tc.unknown; resp.Declined != want {
+				t.Errorf("declined %v, want %v", resp.Declined, want)
 			}
 			if resp.Success != tc.success || resp.Status != tc.status || resp.ErrorCode != tc.code {
 				t.Errorf("got success %v status %s code %q", resp.Success, resp.Status, resp.ErrorCode)
@@ -919,8 +924,10 @@ func TestRefundPayment(t *testing.T) {
 		code     string
 		message  string
 		returned bool
+		unknown  bool // refused, but whether the bank acted is not certain
 		wantErr  bool
 	}{
+		{name: "a code whose effect is not known", req: provider.RefundRequest{RefundAmount: 1}, rows: paid, opStatus: 200, opBody: `<approved>0</approved><respCode>0999</respCode>`, code: "0999", returned: true, unknown: true},
 		{name: "refunded", req: provider.RefundRequest{RefundAmount: 50.5}, rows: paid, opStatus: 200, opBody: `<approved>1</approved><hostlogkey>RETKEY</hostlogkey>`, success: true, returned: true},
 		{name: "second partial refund", req: provider.RefundRequest{RefundAmount: 10}, rows: []string{row("Sale", "1", "SALEKEY"), row("Return", "1", "R")}, opStatus: 200, opBody: `<approved>1</approved>`, success: true, returned: true},
 		{name: "not settled yet", req: provider.RefundRequest{RefundAmount: 50.5}, rows: paid, opStatus: 200, opBody: `<approved>0</approved><respCode>0411</respCode>`, code: "0411", returned: true},
@@ -946,13 +953,16 @@ func TestRefundPayment(t *testing.T) {
 				t.Errorf("return sent = %d, want %v", returns, tc.returned)
 			}
 			if tc.wantErr {
-				if err == nil {
-					t.Errorf("want an error, got %+v", resp)
+				if err == nil || errors.Is(err, provider.ErrNotSent) == tc.returned || errors.Is(err, provider.ErrProviderUnreachable) {
+					t.Errorf("sent %v, got %+v, %v", tc.returned, resp, err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("RefundPayment: %v", err)
+			}
+			if want := !tc.success && !tc.unknown; resp.Declined != want {
+				t.Errorf("declined %v, want %v", resp.Declined, want)
 			}
 			if resp.Success != tc.success || resp.ErrorCode != tc.code {
 				t.Errorf("got success %v code %q", resp.Success, resp.ErrorCode)

@@ -15,35 +15,33 @@ type RefundLedger struct {
 }
 
 // RefundLedgerReader is implemented by providers that can read a payment's refunds and cancel back
-// from the bank. Cancels and refunds are guarded against a duplicate only for them.
+// from the bank, so GoPay settles a lost answer itself. For every other provider a lost answer blocks
+// the payment's cancels and refunds until someone checks the bank and closes the operation.
 type RefundLedgerReader interface {
 	RefundLedger(ctx context.Context, paymentID string, logID int64) (RefundLedger, error)
 }
 
-// beginOperation opens a cancel or refund before the provider call. opID 0 with no error means the
-// payment is not guarded (its provider cannot read its ledger, or it has no payments row). replay
-// reports that an earlier, identical operation already reached the bank, so nothing is to be sent.
-func (s *PaymentService) beginOperation(ctx context.Context, p PaymentProvider, key PaymentKey, kind string, amount *float64, logID int64) (opID int64, replay bool, err error) {
-	ledger, ok := p.(RefundLedgerReader)
-	store := s.recorder.store
-	if !ok || store == nil || key.ProviderPaymentID == "" {
-		return 0, false, nil
+// beginOperation opens a cancel or refund before the provider call, for every provider. replay reports
+// that an earlier, identical operation already reached the bank, so nothing is to be sent.
+func (r paymentRecorder) beginOperation(ctx context.Context, p any, key PaymentKey, kind string, amount *float64, logID int64) (opID int64, replay bool, err error) {
+	if key.ProviderPaymentID == "" {
+		return 0, false, invalid("payment id is required")
 	}
-	if kind == OperationRefund && amount == nil {
-		// The ledger cannot place a refund without an amount, so recording one would block the
-		// payment for good. A ledger provider refuses it anyway (Paycell needs an amount).
-		return 0, false, nil
+	if amount != nil && MinorUnits(*amount) <= 0 {
+		return 0, false, invalid("refund amount must be at least 0.01")
+	}
+	store := r.store
+	if store == nil {
+		return 0, false, operationNotRecorded(key, "payment store", errors.New("no payment store"))
 	}
 
-	rowID, err := store.FindPayment(ctx, key)
-	if errors.Is(err, ErrPaymentRowNotFound) {
-		return 0, false, nil
-	}
-	if err != nil {
+	target := OperationTarget{PaymentKey: key}
+	target.PaymentRowID, err = store.FindPayment(ctx, key)
+	if err != nil && !errors.Is(err, ErrPaymentRowNotFound) {
 		return 0, false, operationNotRecorded(key, "payment lookup", err)
 	}
 
-	open, err := store.UnsettledOperation(ctx, rowID)
+	open, err := store.UnsettledOperation(ctx, target)
 	if err != nil {
 		return 0, false, operationNotRecorded(key, "open operation lookup", err)
 	}
@@ -51,7 +49,11 @@ func (s *PaymentService) beginOperation(ctx context.Context, p PaymentProvider, 
 		if open.Outcome == OutcomePending && !open.Aged {
 			return 0, false, ErrOperationInFlight
 		}
-		landed, err := s.settleOperation(ctx, ledger, store, rowID, open, key, logID)
+		ledger, ok := p.(RefundLedgerReader)
+		if !ok {
+			return 0, false, operationUnresolved(key, open, "the provider's refunds cannot be read")
+		}
+		landed, err := settleOperation(ctx, ledger, store, target, open, logID)
 		if err != nil {
 			return 0, false, err
 		}
@@ -60,20 +62,59 @@ func (s *PaymentService) beginOperation(ctx context.Context, p PaymentProvider, 
 		}
 	}
 
-	opID, err = store.OpenOperation(ctx, rowID, kind, amount, logID)
+	opID, err = store.OpenOperation(ctx, target, kind, amount, logID)
 	if errors.Is(err, ErrOperationInFlight) {
 		return 0, false, err
 	}
 	if err != nil {
 		return 0, false, operationNotRecorded(key, "open operation", err)
 	}
+	if ledger, ok := p.(RefundLedgerReader); ok && kind == OperationRefund && amount != nil {
+		r.recordRefundedBefore(ctx, ledger, target, opID, logID)
+		if err := ctx.Err(); err != nil { // the request ended during the read and nothing was sent
+			r.finishOperation(ctx, key.Provider, opID, OutcomeRefused)
+			return 0, false, operationNotRecorded(key, "ledger read", err)
+		}
+	}
 	return opID, false, nil
+}
+
+// ledgerBeforeTimeout bounds the ledger read before a refund, so the refund keeps most of the request's time.
+const ledgerBeforeTimeout = 10 * time.Second
+
+// recordRefundedBefore stores what the bank has returned so far, read while the operation holds the
+// payment. GoPay's own total cannot stand in for it: a refund made in the bank's panel is not in there.
+// Without it the refund is still sent, but a lost answer then has to be settled by hand.
+func (r paymentRecorder) recordRefundedBefore(ctx context.Context, ledger RefundLedgerReader, target OperationTarget, opID, logID int64) {
+	err := func() error {
+		ctx, cancel := context.WithTimeout(ctx, ledgerBeforeTimeout)
+		defer cancel()
+		led, err := ledger.RefundLedger(ctx, target.ProviderPaymentID, logID)
+		if err != nil {
+			return err
+		}
+		recorded, err := r.store.SucceededRefundTotal(ctx, target)
+		if err != nil {
+			return err
+		}
+		if led.RefundedMinor < MinorUnits(recorded) {
+			return errors.New("the ledger does not list every recorded refund yet")
+		}
+		return r.store.RecordRefundedBefore(ctx, opID, led.RefundedMinor)
+	}()
+	if err != nil {
+		logger.Warn("Refund total before a refund is not known", logger.LogContext{
+			Provider: target.Provider,
+			Fields:   map[string]any{"payment_id": target.ProviderPaymentID, "operation": opID, "error": err.Error()},
+		})
+	}
 }
 
 // settleOperation decides an operation whose outcome is unknown from the provider's own ledger and
 // closes it. It answers whether the operation reached the bank; anything it cannot decide is
 // ErrOperationUnresolved, and the operation stays open.
-func (s *PaymentService) settleOperation(ctx context.Context, ledger RefundLedgerReader, store PaymentStore, rowID int64, op *PaymentOperation, key PaymentKey, logID int64) (bool, error) {
+func settleOperation(ctx context.Context, ledger RefundLedgerReader, store PaymentStore, target OperationTarget, op *PaymentOperation, logID int64) (bool, error) {
+	key := target.PaymentKey
 	led, err := ledger.RefundLedger(ctx, key.ProviderPaymentID, logID)
 	if err != nil {
 		return false, operationUnresolved(key, op, "ledger read failed: "+err.Error())
@@ -84,22 +125,18 @@ func (s *PaymentService) settleOperation(ctx context.Context, ledger RefundLedge
 	case OperationCancel:
 		landed, known = led.Reversed, true
 	case OperationRefund:
-		if op.Amount == nil {
-			break // a full refund's amount is not recorded, so the ledger cannot place it
-		}
-		recorded, err := store.SucceededRefundTotal(ctx, rowID)
-		if err != nil {
-			return false, operationUnresolved(key, op, "refund total read failed: "+err.Error())
+		if op.Amount == nil || op.RefundedBefore == nil {
+			break // without the amount and the total before it, the ledger cannot place the refund
 		}
 		switch led.RefundedMinor {
-		case MinorUnits(recorded) + MinorUnits(*op.Amount):
+		case *op.RefundedBefore + MinorUnits(*op.Amount):
 			landed, known = true, true
-		case MinorUnits(recorded):
+		case *op.RefundedBefore:
 			known = true
 		}
 	}
 	if !known {
-		return false, operationUnresolved(key, op, "the provider's refunds do not match the recorded ones")
+		return false, operationUnresolved(key, op, "the provider's refunds do not place this one")
 	}
 	if !landed && !op.Aged {
 		// A ledger read seconds after the call may not list it yet; only a landed one is certain now.
@@ -120,21 +157,27 @@ func (s *PaymentService) settleOperation(ctx context.Context, ledger RefundLedge
 	return landed, nil
 }
 
-// finishOperation closes an operation with the provider's answer. Anything but a success is unknown:
-// a Go error may have reached the bank, and a provider answer may be "still processing" rather than a
-// decline. The next operation settles it from the ledger. A failed close leaves it pending, and it is
-// settled once aged.
-func (s *PaymentService) finishOperation(ctx context.Context, providerName string, opID int64, success bool) {
-	if opID == 0 {
-		return
+// operationOutcome reads how a provider call ended. Refused needs proof that no money moved: the call
+// was not sent, never connected, or the provider answered with a definite no (declined). Any other
+// failure is unknown: an error may have reached the bank, and an answer may mean "still processing".
+func operationOutcome(success, declined bool, err error) OperationOutcome {
+	var refusal *ProviderRefusal
+	switch {
+	case err == nil && success:
+		return OutcomeSucceeded
+	case err == nil && declined,
+		errors.Is(err, ErrNotSent), errors.Is(err, ErrProviderUnreachable), errors.As(err, &refusal):
+		return OutcomeRefused
+	default:
+		return OutcomeUnknown
 	}
-	outcome := OutcomeUnknown
-	if success {
-		outcome = OutcomeSucceeded
-	}
+}
+
+// finishOperation closes an operation. A failed close leaves it pending, which counts as unknown once aged.
+func (r paymentRecorder) finishOperation(ctx context.Context, providerName string, opID int64, outcome OperationOutcome) {
 	ctx, cancel := afterProvider(ctx)
 	defer cancel()
-	if err := s.recorder.store.CloseOperation(ctx, opID, outcome); err != nil {
+	if err := r.store.CloseOperation(ctx, opID, outcome); err != nil {
 		logger.Error("Failed to close payment operation", err, logger.LogContext{
 			Provider: providerName,
 			Fields:   map[string]any{"operation": opID, "outcome": string(outcome)},

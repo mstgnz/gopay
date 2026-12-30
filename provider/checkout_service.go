@@ -2,16 +2,19 @@ package provider
 
 import (
 	"context"
+	"strconv"
 )
 
 // CheckoutService runs hosted-checkout operations: it resolves the tenant's provider, checks the
 // HostedCheckoutProvider capability, validates the request and logs each call like PaymentService.
 type CheckoutService struct {
-	log operationLog
+	log      operationLog
+	recorder paymentRecorder
 }
 
-func NewCheckoutService(logger PaymentLogger) *CheckoutService {
-	return &CheckoutService{log: operationLog{logger: logger}}
+// NewCheckoutService creates the service. store guards cancels and refunds against duplicates.
+func NewCheckoutService(logger PaymentLogger, store PaymentStore) *CheckoutService {
+	return &CheckoutService{log: operationLog{logger: logger}, recorder: paymentRecorder{store: store}}
 }
 
 func checkoutProvider(ctx context.Context, providerName, environment string) (HostedCheckoutProvider, int, error) {
@@ -76,7 +79,18 @@ func (s *CheckoutService) CancelPayment(ctx context.Context, environment, provid
 
 	logID, started := s.log.start(ctx, tenantID, providerName, "POST", "/checkout/cancel", request, request.IP)
 	request.LogID = logID
+	key := PaymentKey{TenantID: tenantID, Provider: providerName, Environment: environment, ProviderPaymentID: request.PaymentID}
+	opID, replay, err := s.recorder.beginOperation(ctx, hc, key, OperationCancel, nil, logID)
+	if err != nil || replay {
+		resp := &HostedCancelResult{PaymentID: request.PaymentID, ConversationID: request.ConversationID}
+		s.log.finish(ctx, providerName, logID, started, resp, err)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
 	resp, err := hc.CancelHostedPayment(ctx, request)
+	s.recorder.finishOperation(ctx, providerName, opID, operationOutcome(resp != nil, false, err))
 	s.log.finish(ctx, providerName, logID, started, resp, err)
 	return resp, err
 }
@@ -90,10 +104,26 @@ func (s *CheckoutService) RefundItem(ctx context.Context, environment, providerN
 	if err := ValidateHostedRefund(request); err != nil {
 		return nil, err
 	}
+	price, err := strconv.ParseFloat(request.Price, 64)
+	if err != nil {
+		return nil, invalid("price must be a number")
+	}
 
 	logID, started := s.log.start(ctx, tenantID, providerName, "POST", "/checkout/refund", request, request.IP)
 	request.LogID = logID
+	key := PaymentKey{TenantID: tenantID, Provider: providerName, Environment: environment, ProviderPaymentID: request.PaymentTransactionID}
+	opID, replay, err := s.recorder.beginOperation(ctx, hc, key, OperationRefund, &price, logID)
+	if err != nil || replay {
+		resp := &HostedRefundResult{PaymentTransactionID: request.PaymentTransactionID, Price: request.Price,
+			Currency: request.Currency, ConversationID: request.ConversationID}
+		s.log.finish(ctx, providerName, logID, started, resp, err)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
 	resp, err := hc.RefundHostedItem(ctx, request)
+	s.recorder.finishOperation(ctx, providerName, opID, operationOutcome(resp != nil, false, err))
 	s.log.finish(ctx, providerName, logID, started, resp, err)
 	return resp, err
 }

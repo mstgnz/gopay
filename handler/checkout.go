@@ -208,7 +208,7 @@ func (h *CheckoutHandler) CancelPayment(w http.ResponseWriter, r *http.Request) 
 		Reason: body.Reason, Description: body.Description,
 	})
 	if err != nil {
-		writeProviderError(w, providerName, "cancel checkout payment", err)
+		writeHostedOperationError(w, providerName, "cancel checkout payment", err)
 		return
 	}
 	response.Success(w, http.StatusOK, "Payment cancelled", result)
@@ -230,7 +230,7 @@ func (h *CheckoutHandler) RefundItem(w http.ResponseWriter, r *http.Request) {
 		IP: body.IP, ConversationID: body.ConversationID, Reason: body.Reason, Description: body.Description,
 	})
 	if err != nil {
-		writeProviderError(w, providerName, "refund checkout item", err)
+		writeHostedOperationError(w, providerName, "refund checkout item", err)
 		return
 	}
 	response.Success(w, http.StatusOK, "Item refunded", result)

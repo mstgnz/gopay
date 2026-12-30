@@ -193,22 +193,22 @@ func (p *PayTRProvider) GetPaymentStatus(ctx context.Context, request provider.G
 // CancelPayment cancels a payment (PayTR handles this via refund with 0 commission)
 func (p *PayTRProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("paytr: paymentID is required")
+		return nil, provider.NotSent(errors.New("paytr: paymentID is required"))
 	}
 
 	// PayTR doesn't have a separate cancel endpoint
 	// We need to use refund endpoint with full amount
-	return nil, errors.New("paytr: payment cancellation is handled via refund operations")
+	return nil, provider.NotSent(errors.New("paytr: payment cancellation is handled via refund operations"))
 }
 
 // RefundPayment issues a refund for a payment
 func (p *PayTRProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("paytr: paymentID is required for refund")
+		return nil, provider.NotSent(errors.New("paytr: paymentID is required for refund"))
 	}
 
 	if request.RefundAmount <= 0 {
-		return nil, errors.New("paytr: refund amount must be greater than 0")
+		return nil, provider.NotSent(errors.New("paytr: refund amount must be greater than 0"))
 	}
 
 	// Convert amount to PayTR format (multiply by 100 for kuruş)

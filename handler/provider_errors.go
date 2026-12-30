@@ -41,6 +41,16 @@ func decodeStrict(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bo
 	return nil
 }
 
+// writeHostedOperationError is writeProviderError for a hosted cancel or refund, where 503 says the
+// operation was not sent.
+func writeHostedOperationError(w http.ResponseWriter, providerName, operation string, err error) {
+	if operationNotSent(err) && !errors.Is(err, provider.ErrInvalidRequest) {
+		response.Error(w, http.StatusServiceUnavailable, "The operation was not sent", err)
+		return
+	}
+	writeProviderError(w, providerName, operation, err)
+}
+
 // writeProviderError maps a checkout or marketplace service error to the HTTP contract in
 // provider/iyzico/README.md.
 func writeProviderError(w http.ResponseWriter, providerName, operation string, err error) {
@@ -50,6 +60,8 @@ func writeProviderError(w http.ResponseWriter, providerName, operation string, e
 		response.Error(w, http.StatusBadRequest, "Invalid request", err)
 	case errors.Is(err, provider.ErrCheckoutUnsupported), errors.Is(err, provider.ErrMarketplaceUnsupported):
 		response.Error(w, http.StatusBadRequest, "Provider does not support this operation", err)
+	case errors.Is(err, provider.ErrOperationInFlight), errors.Is(err, provider.ErrOperationUnresolved), errors.Is(err, provider.ErrOperationNotRecorded):
+		response.Error(w, operationErrorStatus(err), "The operation was not sent", err)
 	case errors.As(err, &refusal):
 		response.Return(w, http.StatusUnprocessableEntity, false, "Provider refused the request", map[string]any{
 			"kind": kindRefused, "providerErrorCode": refusal.Code,

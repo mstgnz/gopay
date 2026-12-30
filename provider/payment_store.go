@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
+
+	"github.com/lib/pq"
 )
 
 // Payment channels: how a payment row was started.
@@ -32,6 +35,17 @@ const (
 
 // ErrPaymentRowNotFound means no payments row matches; payments started before the table existed have none.
 var ErrPaymentRowNotFound = errors.New("payment row not found")
+
+// ErrPaymentStartInFlight refuses a payment start while another one with the same consumer reference
+// is waiting for its provider.
+var ErrPaymentStartInFlight = errors.New("a payment with the same reference is being started; retry later")
+
+// startAbandonedAfter is how old an initiated row must be before it no longer blocks its reference: the
+// handlers give a start 30 s, so by then the call has ended and the row lost its outcome.
+const startAbandonedAfter = 2 * time.Minute
+
+// startOpenIndex is the partial unique index that refuses a second start in progress.
+const startOpenIndex = "payments_start_open"
 
 // NewPaymentRecord is a payment attempt as GoPay knows it before calling the provider.
 type NewPaymentRecord struct {
@@ -72,16 +86,18 @@ type PaymentKey struct {
 
 // PaymentStore persists payments and their events. The services own it; providers never see it.
 type PaymentStore interface {
+	// InsertPayment answers ErrPaymentStartInFlight while another start with the same reference runs.
 	InsertPayment(ctx context.Context, rec NewPaymentRecord) (int64, error)
 	RecordEvent(ctx context.Context, paymentRowID int64, ev PaymentEvent) error
 	// FindPayment returns the newest row for the key: a consumer id is not unique per tenant.
 	FindPayment(ctx context.Context, key PaymentKey) (int64, error)
 	FindPaymentByStartLog(ctx context.Context, tenantID int, providerName string, startLogID int64) (int64, error)
 
-	OpenOperation(ctx context.Context, paymentRowID int64, kind string, amount *float64, logID int64) (int64, error)
+	OpenOperation(ctx context.Context, target OperationTarget, kind string, amount *float64, logID int64) (int64, error)
+	RecordRefundedBefore(ctx context.Context, opID, refundedMinor int64) error
 	CloseOperation(ctx context.Context, opID int64, outcome OperationOutcome) error
-	UnsettledOperation(ctx context.Context, paymentRowID int64) (*PaymentOperation, error)
-	SucceededRefundTotal(ctx context.Context, paymentRowID int64) (float64, error)
+	UnsettledOperation(ctx context.Context, target OperationTarget) (*PaymentOperation, error)
+	SucceededRefundTotal(ctx context.Context, target OperationTarget) (float64, error)
 }
 
 // SQLPaymentStore is the PostgreSQL PaymentStore.
@@ -99,6 +115,38 @@ func (s *SQLPaymentStore) InsertPayment(ctx context.Context, rec NewPaymentRecor
 	if rec.TenantID <= 0 {
 		return 0, fmt.Errorf("invalid tenant ID: %d", rec.TenantID)
 	}
+	id, err := s.insertInitiated(ctx, rec)
+	if !errors.Is(err, ErrPaymentStartInFlight) {
+		return id, err
+	}
+	released, releaseErr := s.releaseAbandonedStart(ctx, rec)
+	if releaseErr != nil {
+		return 0, releaseErr
+	}
+	if !released {
+		return 0, err
+	}
+	return s.insertInitiated(ctx, rec)
+}
+
+// releaseAbandonedStart closes an initiated row that outlived every timeout and still holds the reference.
+func (s *SQLPaymentStore) releaseAbandonedStart(ctx context.Context, rec NewPaymentRecord) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE payments SET status = $4, error_code = 'START_ABANDONED', updated_at = now()
+		WHERE tenant_id = $1 AND environment = $2 AND consumer_reference = $3 AND status = 'initiated'
+			AND created_at < now() - make_interval(secs => $5)`,
+		rec.TenantID, rec.Environment, rec.ConsumerReference, string(paymentError), startAbandonedAfter.Seconds())
+	if err != nil {
+		return false, fmt.Errorf("failed to release an abandoned payment start: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read the released payment starts: %w", err)
+	}
+	return n > 0, nil
+}
+
+func (s *SQLPaymentStore) insertInitiated(ctx context.Context, rec NewPaymentRecord) (int64, error) {
 	query := `
 		INSERT INTO payments (
 			tenant_id, provider_id, environment, channel, consumer_reference,
@@ -114,6 +162,10 @@ func (s *SQLPaymentStore) InsertPayment(ctx context.Context, rec NewPaymentRecor
 		rec.TenantID, rec.Provider, rec.Environment, rec.Channel, nullString(rec.ConsumerReference),
 		rec.Amount, rec.Currency, rec.Installment, string(paymentInitiated), nullInt64(rec.StartLogID),
 	).Scan(&id)
+	var dbErr *pq.Error
+	if errors.As(err, &dbErr) && dbErr.Code == "23505" && dbErr.Constraint == startOpenIndex {
+		return 0, ErrPaymentStartInFlight
+	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert payment: %w", err)
 	}

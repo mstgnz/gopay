@@ -30,8 +30,10 @@ Every answer is `{"code", "success", "message", "error", "data"}`.
 |---|---|---|---|
 | 200 | | The call was done (for a result lookup: see `outcome`). | Act on `data`. |
 | 400 | | GoPay refused the request before calling iyzico (`error` names the field). | Fix the request. |
+| 409 | | Cancel and refund only: another one is running, or an earlier one has no known outcome. This request was not sent. | Retry later; the earlier one may have returned the money. |
+| 503 | | Cancel and refund only: the call was not sent, because GoPay could not record it first or could not connect to iyzico. | Retry later. |
 | 422 | `refused` | iyzico answered and refused. `providerErrorCode`, `providerErrorMessage`, `retryable`. | Same call unchanged will fail; see the codes below. |
-| 502 | `unavailable` | No answer from iyzico: network, timeout, HTTP 5xx or 429, rate limit (50000), an unreadable answer, or an initialize/refund answer whose signature does not match. | **Outcome unknown.** Read the state again later; never record it as failed. |
+| 502 | `unavailable` | No answer from iyzico: network (a cancel or refund that never connected is `503`), timeout, HTTP 5xx or 429, rate limit (50000), an unreadable answer, or an initialize/refund answer whose signature does not match. | **Outcome unknown.** Read the state again later; never record it as failed. |
 | 500 | `internal` | GoPay error (for example, no iyzico keys for this tenant). | **Outcome unknown.** Same as 502. |
 
 Only `200` and `422` are answers from iyzico.
@@ -178,8 +180,10 @@ does not say which day the bank has closed, so:
 `price` at most the item's `paidPrice` minus what was refunded already; several partial refunds are
 allowed. `200`: `{"paymentId", "paymentTransactionId", "price", "currency", "conversationId"}`.
 
-**iyzico does not deduplicate refunds.** After a `502` or `500` the refund may have happened. Do not
-send it again blindly: check the merchant panel or wait for reconciliation first.
+**iyzico does not deduplicate refunds, GoPay does.** After a `502` or `500` the refund may have happened.
+GoPay cannot read iyzico's refunds back, so it answers `409` to every further refund of that item until an
+operator checks the merchant panel and closes the operation. A cancel is locked by `paymentId` and a refund by
+`paymentTransactionId`, so the two do not block each other.
 
 ## Marketplace
 

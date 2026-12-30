@@ -19,7 +19,6 @@ func TestEverySQLByPaymentIDNamesTheTenant(t *testing.T) {
 		"logger.go SET response = $1":                      "updates the row its log id names",
 		"logger.go AND (payment_id = $%d OR request::text": "appended to SearchLogs, whose query opens with tenant_id = $1",
 		"provider.go SET payment_id = $2::text":            "updates the callbacks row its token hash names",
-		"payment_operation.go payment_operations":          "payment_id there is a payments row id, handed out only by the tenant-scoped payments lookup",
 		"payment_store.go payment_events":                  "updates a payments row by its id and records the event under that id",
 	}
 
@@ -77,7 +76,7 @@ func TestEverySQLByPaymentIDNamesTheTenant(t *testing.T) {
 		}
 	}
 	t.Logf("walked %d SQL texts naming a payment id", walked)
-	if walked < 19 {
-		t.Fatalf("walked %d SQL texts naming a payment id, want at least 19; the walk no longer sees the packages", walked)
+	if walked < 18 {
+		t.Fatalf("walked %d SQL texts naming a payment id, want at least 18; the walk no longer sees the packages", walked)
 	}
 }

@@ -792,7 +792,7 @@ func threeDFailureMessage(result *PaycellGetThreeDSessionResultResponse) string 
 // CancelPayment cancels a payment (reverse operation)
 func (p *PaycellProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("paycell: paymentID is required")
+		return nil, provider.NotSent(errors.New("paycell: paymentID is required"))
 	}
 	p.logID = request.LogID
 
@@ -804,17 +804,17 @@ func (p *PaycellProvider) CancelPayment(ctx context.Context, request provider.Ca
 	// cancel rather than fall back to a guess: reversing the wrong transaction moves money.
 	originalReferenceNumber, err := p.logs().nested(request.PaymentID, "providerProvisionRequest", "referenceNumber")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get reference number: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get reference number: %s %w", request.PaymentID, err))
 	}
 
 	amountStr, err := p.logs().nested(request.PaymentID, "providerProvisionRequest", "amount")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get amount: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get amount: %s %w", request.PaymentID, err))
 	}
 
 	msisdn, err := p.logs().value(request.PaymentID, "msisdn")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get phone number: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get phone number: %s %w", request.PaymentID, err))
 	}
 	p.phoneNumber = msisdn
 
@@ -900,11 +900,11 @@ func (p *PaycellProvider) CancelPayment(ctx context.Context, request provider.Ca
 // RefundPayment refunds a payment
 func (p *PaycellProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("paycell: paymentID is required")
+		return nil, provider.NotSent(errors.New("paycell: paymentID is required"))
 	}
 
 	if request.RefundAmount <= 0 {
-		return nil, errors.New("paycell: refund amount must be greater than 0")
+		return nil, provider.NotSent(errors.New("paycell: refund amount must be greater than 0"))
 	}
 	p.logID = request.LogID
 
@@ -913,12 +913,12 @@ func (p *PaycellProvider) RefundPayment(ctx context.Context, request provider.Re
 	// order. The amount below is not affected, it comes from the caller's request.
 	originalReferenceNumber, err := p.logs().nested(request.PaymentID, "providerProvisionRequest", "referenceNumber")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get reference number: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get reference number: %s %w", request.PaymentID, err))
 	}
 
 	msisdn, err := p.logs().value(request.PaymentID, "msisdn")
 	if err != nil {
-		return nil, fmt.Errorf("failed to get phone number: %s %w", request.PaymentID, err)
+		return nil, provider.NotSent(fmt.Errorf("failed to get phone number: %s %w", request.PaymentID, err))
 	}
 	p.phoneNumber = msisdn
 

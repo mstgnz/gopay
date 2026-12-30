@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -463,11 +464,33 @@ func (p *NkolayProvider) GetPaymentStatus(ctx context.Context, request provider.
 		Success:       status == provider.StatusSuccessful,
 		Status:        status,
 		Message:       "Payment status: " + string(status),
+		Amount:        listedSaleAmount(items),
 		SystemTime:    timePtr(time.Now()),
 		ProviderResponse: map[string]any{
 			"transactions": listItemsForResponse(items),
 		},
 	}, nil
+}
+
+// listedSaleAmount is the amount GoPay sent for the sale, as PaymentList records it: TRANSACTION_AMOUNT.
+// AUTHORIZATION_AMOUNT is what the card paid, Nkolay's commission included. 0, which leaves the field out
+// of the answer, means no sale row carries a readable amount.
+func listedSaleAmount(items []paymentListItem) float64 {
+	var amount float64
+	for _, it := range items {
+		if !strings.EqualFold(it.transactionType, "sales") {
+			continue
+		}
+		listed, err := strconv.ParseFloat(it.transactionAmount, 64)
+		if err != nil || math.IsInf(listed, 0) || provider.MinorUnits(listed) <= 0 {
+			listed = 0
+		}
+		if strings.EqualFold(it.status, listStatusSuccess) {
+			return listed
+		}
+		amount = listed
+	}
+	return amount
 }
 
 // rejectedStartStatus answers failed for a clientRefCode that PaymentList has no record of and whose
@@ -795,13 +818,13 @@ func hashV2(parts ...string) string {
 // error, because whether the bank acted is then unknown.
 func (p *NkolayProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("nkolay: paymentID is required")
+		return nil, provider.NotSent(errors.New("nkolay: paymentID is required"))
 	}
 	p.logID = request.LogID
 
 	sale, err := p.saleForOperation(ctx, request.PaymentID)
 	if err != nil {
-		return nil, fmt.Errorf("nkolay: cancel not sent: %w", err)
+		return nil, provider.NotSent(fmt.Errorf("nkolay: cancel not sent: %w", err))
 	}
 	answer, err := p.sendCancelRefund(ctx, operationTypeCancel, request.PaymentID, sale.amount, sale.trxDate)
 	if err != nil {
@@ -822,6 +845,7 @@ func (p *NkolayProvider) CancelPayment(ctx context.Context, request provider.Can
 	if !answer.ok() {
 		response.Status = provider.StatusFailed
 		response.ErrorCode = answer.errorCode
+		response.Declined = true // an answered code other than success
 	}
 	if response.Message == "" {
 		response.Message = "Nkolay refused the cancel"
@@ -837,18 +861,18 @@ func (p *NkolayProvider) CancelPayment(ctx context.Context, request provider.Can
 // decide: the card may have paid Nkolay's commission on top of the sale amount.
 func (p *NkolayProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("nkolay: paymentID is required")
+		return nil, provider.NotSent(errors.New("nkolay: paymentID is required"))
 	}
 	// The kuruş the refund guard records is what is sent and answered.
 	refundAmount := float64(provider.MinorUnits(request.RefundAmount)) / 100
 	if refundAmount <= 0 {
-		return nil, errors.New("nkolay: refund amount must be greater than 0")
+		return nil, provider.NotSent(errors.New("nkolay: refund amount must be greater than 0"))
 	}
 	p.logID = request.LogID
 
 	sale, err := p.saleForOperation(ctx, request.PaymentID)
 	if err != nil {
-		return nil, fmt.Errorf("nkolay: refund not sent: %w", err)
+		return nil, provider.NotSent(fmt.Errorf("nkolay: refund not sent: %w", err))
 	}
 	answer, err := p.sendCancelRefund(ctx, operationTypeRefund, request.PaymentID, formatAmount(refundAmount), sale.trxDate)
 	if err != nil {
@@ -868,6 +892,7 @@ func (p *NkolayProvider) RefundPayment(ctx context.Context, request provider.Ref
 	if !answer.ok() {
 		response.Status = "failed"
 		response.ErrorCode = answer.errorCode
+		response.Declined = true // an answered code other than success
 	}
 	if response.Message == "" {
 		response.Message = "Nkolay refused the refund"

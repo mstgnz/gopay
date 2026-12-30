@@ -31,28 +31,42 @@ type fakeStore struct {
 }
 
 type fakeOperation struct {
-	row int64
+	target OperationTarget
 	PaymentOperation
+}
+
+// on matches like the store's SQL: by payments row, or by tenant, provider, environment and reference.
+func (op *fakeOperation) on(t OperationTarget) bool {
+	return (t.PaymentRowID != 0 && op.target.PaymentRowID == t.PaymentRowID) || op.target.PaymentKey == t.PaymentKey
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{events: map[int64][]PaymentEvent{}, byID: map[string]int64{}, byLog: map[int64]int64{}}
 }
 
-// OpenOperation keeps the partial unique index's rule: one pending or unknown operation per row.
-func (f *fakeStore) OpenOperation(_ context.Context, row int64, kind string, amount *float64, _ int64) (int64, error) {
+// OpenOperation keeps the partial unique indexes' rule: one pending or unknown operation per target.
+func (f *fakeStore) OpenOperation(_ context.Context, target OperationTarget, kind string, amount *float64, _ int64) (int64, error) {
 	if f.opErr != nil {
 		return 0, f.opErr
 	}
 	for _, op := range f.ops {
-		if op.row == row && (op.Outcome == OutcomePending || op.Outcome == OutcomeUnknown) {
+		if op.on(target) && (op.Outcome == OutcomePending || op.Outcome == OutcomeUnknown) {
 			return 0, ErrOperationInFlight
 		}
 	}
-	f.ops = append(f.ops, &fakeOperation{row: row, PaymentOperation: PaymentOperation{
+	f.ops = append(f.ops, &fakeOperation{target: target, PaymentOperation: PaymentOperation{
 		ID: int64(len(f.ops) + 1), Kind: kind, Amount: amount, Outcome: OutcomePending,
 	}})
 	return int64(len(f.ops)), nil
+}
+
+// RecordRefundedBefore refuses an ended context like the database driver would.
+func (f *fakeStore) RecordRefundedBefore(ctx context.Context, id, refundedMinor int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.ops[id-1].RefundedBefore = &refundedMinor
+	return nil
 }
 
 func (f *fakeStore) CloseOperation(_ context.Context, id int64, outcome OperationOutcome) error {
@@ -63,9 +77,9 @@ func (f *fakeStore) CloseOperation(_ context.Context, id int64, outcome Operatio
 	return nil
 }
 
-func (f *fakeStore) UnsettledOperation(_ context.Context, row int64) (*PaymentOperation, error) {
+func (f *fakeStore) UnsettledOperation(_ context.Context, target OperationTarget) (*PaymentOperation, error) {
 	for _, op := range f.ops {
-		if op.row == row && (op.Outcome == OutcomePending || op.Outcome == OutcomeUnknown) {
+		if op.on(target) && (op.Outcome == OutcomePending || op.Outcome == OutcomeUnknown) {
 			copied := op.PaymentOperation
 			return &copied, nil
 		}
@@ -73,10 +87,10 @@ func (f *fakeStore) UnsettledOperation(_ context.Context, row int64) (*PaymentOp
 	return nil, nil
 }
 
-func (f *fakeStore) SucceededRefundTotal(_ context.Context, row int64) (float64, error) {
+func (f *fakeStore) SucceededRefundTotal(_ context.Context, target OperationTarget) (float64, error) {
 	total := 0.0
 	for _, op := range f.ops {
-		if op.row == row && op.Kind == OperationRefund && op.Outcome == OutcomeSucceeded && op.Amount != nil {
+		if op.on(target) && op.Kind == OperationRefund && op.Outcome == OutcomeSucceeded && op.Amount != nil {
 			total += *op.Amount
 		}
 	}

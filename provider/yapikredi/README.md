@@ -33,10 +33,13 @@ internet banking (Üye İşyeri - Posnet - Bilgilerim - IP İşlemleri).
   bank answers `0411`; use cancel. GoPay never switches between the two on its own.
 - **Duplicate guard**: GoPay records each cancel and refund before sending it. When the bank's answer to
   GoPay is lost, the next cancel or refund of that payment first reads the `agreement` rows: one that landed is answered as done
-  and not sent again, one that did not is sent. Until that is certain (two minutes after an operation that
-  was not approved, or rows GoPay cannot read) the answer is 409. A retry after a success GoPay recorded but
-  the consumer never received is a new refund. Refunds made in the bank's own panel are unknown to GoPay, so a
-  lost answer after one stays 409 until the operation is closed by hand.
+  and not sent again, one that did not is sent. Until that is certain (two minutes after an operation with no
+  clear answer, or rows GoPay cannot read) the answer is 409. The refusals `0211`, `0218` and `0411` are clear, so
+  the refund or cancel to use instead can follow at once. A retry after a success GoPay recorded but
+  the consumer never received is a new refund. Before a refund GoPay stores the total the bank has returned so far, so a
+  refund made earlier in the bank's own panel does not confuse the check. One made there while GoPay's refund has
+  no known outcome does: the answer then stays 409 until the operation is closed by hand. So does a lost refund whose
+  total before it could not be read.
 - **Status**: the `agreement` service, by orderID (`TDS_` + XID for 3D). Cancel and refund read the
   sale's hostLogKey from it too, so they do not depend on GoPay's log rows.
 

@@ -57,8 +57,12 @@ func (o operationLog) finish(ctx context.Context, providerName string, logID int
 const CodeProviderUnreachable = "PROVIDER_UNREACHABLE"
 
 // providerErrorCode is fallback, or CodeProviderUnreachable when the provider was never reached, so
-// an outage on our side of the connection is told apart from a provider error by error_code.
+// an outage on our side of the connection is told apart from a provider error by error_code. A start
+// refused because the same payment is being started has its own code.
 func providerErrorCode(err error, fallback string) string {
+	if errors.Is(err, ErrPaymentStartInFlight) {
+		return CodePaymentInProgress
+	}
 	if errors.Is(err, ErrProviderUnreachable) {
 		return CodeProviderUnreachable
 	}
@@ -79,6 +83,8 @@ func logErrorCode(err error) string {
 		code = "PROVIDER_UNAVAILABLE"
 	case errors.Is(err, ErrInvalidRequest):
 		code = "INVALID_REQUEST"
+	case errors.Is(err, ErrOperationInFlight), errors.Is(err, ErrOperationUnresolved), errors.Is(err, ErrOperationNotRecorded):
+		code = "OPERATION_REFUSED"
 	}
 	if len(code) > errorCodeLimit {
 		code = code[:errorCodeLimit]

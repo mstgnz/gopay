@@ -121,6 +121,8 @@ type PaymentResponse struct {
 	FraudStatus      int           `json:"fraudStatus,omitempty"`
 	ProviderResponse any           `json:"providerResponse,omitempty"`
 	SessionID        string        `json:"sessionId,omitempty"`
+	// Declined is a cancel's definite no: the provider answered and moved no money. Not sent to consumers.
+	Declined bool `json:"-"`
 }
 
 // RefundRequest contains information to request a refund
@@ -162,6 +164,8 @@ type RefundResponse struct {
 	ErrorCode    string     `json:"errorCode,omitempty"`
 	SystemTime   *time.Time `json:"systemTime,omitempty"`
 	RawResponse  any        `json:"rawResponse,omitempty"`
+	// Declined is a definite no: the provider answered and moved no money. Not sent to consumers.
+	Declined bool `json:"-"`
 }
 
 // CallbackState is the server-side record of a 3D payment, stored in the callbacks table and

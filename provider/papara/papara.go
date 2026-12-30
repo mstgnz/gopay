@@ -175,7 +175,7 @@ func (p *PaparaProvider) CancelPayment(ctx context.Context, request provider.Can
 	// First get the payment details to determine the amount
 	paymentResp, err := p.GetPaymentStatus(ctx, provider.GetPaymentStatusRequest{PaymentID: request.PaymentID})
 	if err != nil {
-		return nil, err
+		return nil, provider.NotSent(err)
 	}
 
 	// Create a full refund request
@@ -208,7 +208,7 @@ func (p *PaparaProvider) CancelPayment(ctx context.Context, request provider.Can
 // RefundPayment issues a refund for a payment
 func (p *PaparaProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("papara: paymentID is required")
+		return nil, provider.NotSent(errors.New("papara: paymentID is required"))
 	}
 
 	// Papara API: Refund için PUT /payments?id=paymentID

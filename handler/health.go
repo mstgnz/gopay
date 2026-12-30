@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mstgnz/gopay/infra/config"
+	"github.com/mstgnz/gopay/infra/logger"
 	"github.com/mstgnz/gopay/infra/middle"
 	"github.com/mstgnz/gopay/infra/postgres"
 	"github.com/mstgnz/gopay/infra/response"
@@ -237,15 +238,26 @@ func (h *HealthHandler) checkProvidersHealth(ctx context.Context) map[string]*Pr
 	// Get available providers from registry
 	availableProviders := provider.GetAvailableProviders()
 
+	var totals map[string]postgres.PaymentTotals
+	if h.postgresLogger != nil {
+		var err error
+		if totals, err = h.postgresLogger.PaymentTotalsByProvider(ctx, postgres.PaymentFilter{}, 24, 0); err != nil {
+			logger.Warn("Provider error rates are not available", logger.LogContext{Fields: map[string]any{"error": err.Error()}})
+		}
+	}
+
 	for _, providerName := range availableProviders {
-		providers[providerName] = h.checkSingleProviderHealth(ctx, providerName)
+		providers[providerName] = h.checkSingleProviderHealth(providerName, totals[providerName])
 	}
 
 	return providers
 }
 
-// checkSingleProviderHealth checks health of a single provider
-func (h *HealthHandler) checkSingleProviderHealth(ctx context.Context, providerName string) *ProviderHealth {
+// maxProviderErrorRate is the share (%) of a day's payments without a verdict above which a provider is degraded.
+const maxProviderErrorRate = 10
+
+// checkSingleProviderHealth checks health of a single provider from its payments of the last day
+func (h *HealthHandler) checkSingleProviderHealth(providerName string, totals postgres.PaymentTotals) *ProviderHealth {
 	health := &ProviderHealth{
 		Configured: true,
 		Available:  true,
@@ -268,17 +280,11 @@ func (h *HealthHandler) checkSingleProviderHealth(ctx context.Context, providerN
 	health.ResponseTime = fmt.Sprintf("%.0fms", float64(responseTime.Nanoseconds())/1e6)
 	health.Status = "healthy"
 
-	// Get error rate from PostgreSQL if available
-	if h.postgresLogger != nil {
-		if stats, err := h.postgresLogger.GetPaymentStats(ctx, 0, providerName, 24); err == nil {
-			if totalReq, ok := stats["total_requests"].(int); ok && totalReq > 0 {
-				if errorCount, ok := stats["error_count"].(int); ok {
-					health.ErrorRate = (float64(errorCount) / float64(totalReq)) * 100
-					if health.ErrorRate > 10 { // More than 10% error rate
-						health.Status = "degraded"
-					}
-				}
-			}
+	// Payments that ended without the provider's verdict. A declined card is not the provider's fault.
+	if totals.Total > 0 {
+		health.ErrorRate = float64(totals.Errors) / float64(totals.Total) * 100
+		if health.ErrorRate > maxProviderErrorRate {
+			health.Status = "degraded"
 		}
 	}
 

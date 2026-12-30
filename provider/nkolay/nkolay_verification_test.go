@@ -298,6 +298,51 @@ func TestGetPaymentStatus_CancelledSaleRow(t *testing.T) {
 	}
 }
 
+// The status amount is what GoPay sent for the sale. AUTHORIZATION_AMOUNT is what the card paid,
+// Nkolay's commission included, and a consumer comparing it with its order would refuse a paid sale.
+// The first row holds the values production listed for a six-installment sale on 2026-12-30.
+func TestGetPaymentStatus_AmountIsTheSaleAmountWithoutCommission(t *testing.T) {
+	const clientRef = "gopay_1798540032059924718"
+	row := func(transactionType, status, amount string) string {
+		return fmt.Sprintf(`{"REFERENCE_CODE":"IKSIRPF1","CLIENT_REFERENCE_CODE":%q,"TRANSACTION_TYPE":%q,"STATUS":%q,`+
+			`"TRANSACTION_AMOUNT":%s,"AUTHORIZATION_AMOUNT":"539136.46","INSTALLMENT_COUNT":6}`, clientRef, transactionType, status, amount)
+	}
+	for name, tc := range map[string]struct {
+		rows []string
+		want float64
+	}{
+		"six installments":            {[]string{row("SALES", "SUCCESS", `"467000.00"`)}, 467000},
+		"a JSON number":               {[]string{row("SALES", "SUCCESS", `467000.5`)}, 467000.5},
+		"a refund row is not a sale":  {[]string{row("REFUND", "SUCCESS", `"10.00"`), row("SALES", "SUCCESS", `"467000.00"`)}, 467000},
+		"the successful of two sales": {[]string{row("SALES", "ERROR", `"1.00"`), row("SALES", "SUCCESS", `"467000.00"`)}, 467000},
+		"a failed sale":               {[]string{row("SALES", "ERROR", `"467000.00"`)}, 467000},
+		"only a cancel row":           {[]string{row("CANCEL", "SUCCESS", `"467000.00"`)}, 0},
+		"missing":                     {[]string{row("SALES", "SUCCESS", `null`)}, 0},
+		"decimal comma":               {[]string{row("SALES", "SUCCESS", `"467000,00"`)}, 0},
+		"not a number":                {[]string{row("SALES", "SUCCESS", `"NaN"`)}, 0},
+		"infinite":                    {[]string{row("SALES", "SUCCESS", `"Inf"`)}, 0},
+		"negative":                    {[]string{row("SALES", "SUCCESS", `"-1.00"`)}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, _ := newListProvider(t, func(url.Values) (int, string) { return http.StatusOK, listAnswer(tc.rows...) }, lookupReturning(clientRef))
+			resp, err := p.GetPaymentStatus(context.Background(), provider.GetPaymentStatusRequest{PaymentID: "IKSIRPF1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Amount != tc.want {
+				t.Errorf("amount %v, want %v", resp.Amount, tc.want)
+			}
+			body, err := json.Marshal(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(body), `"amount"`); got != (tc.want != 0) {
+				t.Errorf("amount field present %v for %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestGetPaymentStatus_NewAfterCallbackExpiryIsFailed(t *testing.T) {
 	old := fmt.Sprintf("gopay_%d", time.Now().Add(-provider.CallbackStateTTL-time.Minute).UnixNano())
 	p, _ := newListProvider(t, func(url.Values) (int, string) {

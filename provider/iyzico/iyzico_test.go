@@ -180,12 +180,12 @@ func TestCommonCancelPayment(t *testing.T) {
 
 	p, _ = newTestProvider(t, http.StatusOK, `{"status":"failure","errorCode":"5086","errorMessage":"x"}`)
 	got, err = p.CancelPayment(context.Background(), provider.CancelRequest{PaymentID: "12345"})
-	if err != nil || got.Success || got.ErrorCode != "5086" {
+	if err != nil || got.Success || !got.Declined || got.ErrorCode != "5086" {
 		t.Fatalf("refusal: got %+v %v", got, err)
 	}
 
 	p, _ = newTestProvider(t, http.StatusBadGateway, `x`)
-	if _, err := p.CancelPayment(context.Background(), provider.CancelRequest{PaymentID: "1"}); !errors.Is(err, provider.ErrProviderUnavailable) {
+	if _, err := p.CancelPayment(context.Background(), provider.CancelRequest{PaymentID: "1"}); !errors.Is(err, provider.ErrProviderUnavailable) || errors.Is(err, provider.ErrNotSent) || errors.Is(err, provider.ErrProviderUnreachable) {
 		t.Errorf("want unavailable, got %v", err)
 	}
 	if _, err := p.CancelPayment(context.Background(), provider.CancelRequest{}); err == nil {
@@ -206,16 +206,16 @@ func TestCommonRefundPayment(t *testing.T) {
 
 	p, _ = newTestProvider(t, http.StatusOK, `{"status":"failure","errorCode":"10223","errorMessage":"End of day"}`)
 	got, err = p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "777", RefundAmount: 1})
-	if err != nil || got.Success || got.ErrorCode != "10223" {
+	if err != nil || got.Success || !got.Declined || got.ErrorCode != "10223" {
 		t.Fatalf("refusal: got %+v %v", got, err)
 	}
 
 	p, _ = newTestProvider(t, http.StatusOK, refundAnswerJSON(t, false))
-	if _, err := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "777", RefundAmount: 100}); !errors.Is(err, provider.ErrProviderUnavailable) {
+	if _, err := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "777", RefundAmount: 100}); !errors.Is(err, provider.ErrProviderUnavailable) || errors.Is(err, provider.ErrNotSent) || errors.Is(err, provider.ErrProviderUnreachable) {
 		t.Errorf("bad signature: want unavailable, got %v", err)
 	}
 	p, _ = newTestProvider(t, http.StatusBadGateway, `x`)
-	if _, err := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "777", RefundAmount: 1}); !errors.Is(err, provider.ErrProviderUnavailable) {
+	if _, err := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "777", RefundAmount: 1}); !errors.Is(err, provider.ErrProviderUnavailable) || errors.Is(err, provider.ErrNotSent) || errors.Is(err, provider.ErrProviderUnreachable) {
 		t.Errorf("transport: want unavailable, got %v", err)
 	}
 	if _, err := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "777"}); err == nil {

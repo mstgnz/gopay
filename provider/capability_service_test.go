@@ -145,7 +145,7 @@ func cacheCapable(t *testing.T, err error) *capableProvider {
 func TestCheckoutServiceRunsValidatesAndLogs(t *testing.T) {
 	p := cacheCapable(t, nil)
 	log := &fakeLogger{}
-	s := NewCheckoutService(log)
+	s := NewCheckoutService(log, newFakeStore())
 	ctx := capCtx()
 
 	session, err := s.StartCheckout(ctx, capEnv, capProvider, validCheckout())
@@ -175,7 +175,7 @@ func TestCheckoutServiceRunsValidatesAndLogs(t *testing.T) {
 func TestCheckoutServiceRefusesInvalidRequestsBeforeTheProvider(t *testing.T) {
 	p := cacheCapable(t, nil)
 	log := &fakeLogger{}
-	s := NewCheckoutService(log)
+	s := NewCheckoutService(log, newFakeStore())
 	ctx := capCtx()
 
 	bad := validCheckout()
@@ -213,7 +213,7 @@ func TestCapabilityServicesLogTheFailureClass(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cacheCapable(t, tc.err)
 			log := &fakeLogger{}
-			_, err := NewCheckoutService(log).RefundItem(capCtx(), capEnv, capProvider,
+			_, err := NewCheckoutService(log, newFakeStore()).RefundItem(capCtx(), capEnv, capProvider,
 				HostedRefundRequest{PaymentTransactionID: "7", Price: "1", Currency: "TRY", IP: "1.2.3.4"})
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("the provider error must pass through unchanged, got %v", err)
@@ -228,7 +228,7 @@ func TestCapabilityServicesLogTheFailureClass(t *testing.T) {
 func TestCapabilityServicesWithoutCapability(t *testing.T) {
 	cacheStubAs(t, capProvider)
 	ctx := capCtx()
-	if _, err := NewCheckoutService(&fakeLogger{}).CheckoutResult(ctx, capEnv, capProvider, HostedCheckoutResultRequest{Token: "t"}); !errors.Is(err, ErrCheckoutUnsupported) {
+	if _, err := NewCheckoutService(&fakeLogger{}, newFakeStore()).CheckoutResult(ctx, capEnv, capProvider, HostedCheckoutResultRequest{Token: "t"}); !errors.Is(err, ErrCheckoutUnsupported) {
 		t.Errorf("checkout: %v", err)
 	}
 	if _, err := NewMarketplaceService(&fakeLogger{}).ApproveItem(ctx, capEnv, capProvider, ItemApprovalRequest{PaymentTransactionID: "7"}); !errors.Is(err, ErrMarketplaceUnsupported) {
@@ -243,7 +243,7 @@ func cacheStubAs(t *testing.T, name string) {
 }
 
 func TestCapabilityServicesNeedATenant(t *testing.T) {
-	if _, err := NewCheckoutService(nil).CheckoutResult(context.Background(), capEnv, capProvider, HostedCheckoutResultRequest{Token: "t"}); err == nil {
+	if _, err := NewCheckoutService(nil, newFakeStore()).CheckoutResult(context.Background(), capEnv, capProvider, HostedCheckoutResultRequest{Token: "t"}); err == nil {
 		t.Error("checkout without a tenant must fail")
 	}
 	if _, err := NewMarketplaceService(nil).SubMerchantDetail(context.Background(), capEnv, capProvider, SubMerchantDetailRequest{ExternalID: "x"}); err == nil {
@@ -314,7 +314,7 @@ func TestMarketplaceServiceRunsValidatesAndLogs(t *testing.T) {
 
 func TestOperationLogSurvivesALoggingFailure(t *testing.T) {
 	cacheCapable(t, nil)
-	s := NewCheckoutService(&fakeLogger{failLog: true})
+	s := NewCheckoutService(&fakeLogger{failLog: true}, newFakeStore())
 	if _, err := s.CheckoutResult(capCtx(), capEnv, capProvider, HostedCheckoutResultRequest{Token: "t"}); err != nil {
 		t.Fatalf("a log failure must not fail the payment call: %v", err)
 	}
@@ -324,4 +324,41 @@ func TestOperationLogSurvivesALoggingFailure(t *testing.T) {
 		t.Errorf("a nil logger must log nothing, got id %d", id)
 	}
 	o.finish(capCtx(), capProvider, 1, started, nil, nil)
+}
+
+// The hosted cancel and refund have the same guard: a lost answer is not followed by a second call.
+func TestCheckoutCancelAndRefundAreGuarded(t *testing.T) {
+	refund := HostedRefundRequest{PaymentTransactionID: "7", Price: "1.50", Currency: "TRY", IP: "1.2.3.4"}
+	cancel := HostedCancelRequest{PaymentID: "1", IP: "1.2.3.4"}
+	for name, call := range map[string]func(*CheckoutService) error{
+		"refund": func(s *CheckoutService) error {
+			_, err := s.RefundItem(capCtx(), capEnv, capProvider, refund)
+			return err
+		},
+		"cancel": func(s *CheckoutService) error {
+			_, err := s.CancelPayment(capCtx(), capEnv, capProvider, cancel)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := cacheCapable(t, fmt.Errorf("x: %w", ErrProviderUnavailable))
+			log, store := &fakeLogger{}, newFakeStore()
+			s := NewCheckoutService(log, store)
+			_ = call(s)
+			store.ops[0].Aged = true
+			if err := call(s); !errors.Is(err, ErrOperationUnresolved) {
+				t.Fatalf("retry: err %v, want ErrOperationUnresolved", err)
+			}
+			if len(p.calls) != 1 || log.errorCodes[1] != "OPERATION_REFUSED" {
+				t.Errorf("calls %v, codes %v", p.calls, log.errorCodes)
+			}
+
+			refusing, open := cacheCapable(t, &ProviderRefusal{Code: "10223"}), newFakeStore()
+			s = NewCheckoutService(log, open)
+			_, _ = call(s), call(s)
+			if len(refusing.calls) != 2 || open.ops[0].Outcome != OutcomeRefused {
+				t.Errorf("a refusal must not block: calls %v, first %v", refusing.calls, open.ops[0].Outcome)
+			}
+		})
+	}
 }

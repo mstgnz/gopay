@@ -3,6 +3,7 @@ package nkolay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -328,7 +329,7 @@ func TestCancelRefund_Verdict(t *testing.T) {
 			if tt.want == unknown {
 				// Sent and unanswered: an error, and one that does not claim nothing was sent.
 				for op, err := range map[string]error{"cancel": cancelErr, "refund": refundErr} {
-					if err == nil || strings.Contains(err.Error(), "not sent") {
+					if err == nil || errors.Is(err, provider.ErrNotSent) || errors.Is(err, provider.ErrProviderUnreachable) || strings.Contains(err.Error(), "not sent") {
 						t.Errorf("%s: an answer without a verdict must be an error that does not say not sent, got %v", op, err)
 					}
 				}
@@ -339,6 +340,10 @@ func TestCancelRefund_Verdict(t *testing.T) {
 			}
 			if cancelErr != nil || refundErr != nil {
 				t.Fatalf("cancel error %v, refund error %v", cancelErr, refundErr)
+			}
+			// Declined frees the payment for the next operation, so only an answered refusal sets it.
+			if refusal := tt.want == refused; cancel.Declined != refusal || refund.Declined != refusal {
+				t.Errorf("declined: cancel %v, refund %v, want %v", cancel.Declined, refund.Declined, refusal)
 			}
 
 			if tt.want == ok {
@@ -415,7 +420,7 @@ func TestCancelRefund_NothingSentWithoutASuccessfulSale(t *testing.T) {
 			_, cancelErr := p.CancelPayment(context.Background(), provider.CancelRequest{PaymentID: "IKSIRPF1"})
 			_, refundErr := p.RefundPayment(context.Background(), provider.RefundRequest{PaymentID: "IKSIRPF1", RefundAmount: 10})
 			for op, err := range map[string]error{"cancel": cancelErr, "refund": refundErr} {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "not sent") {
+				if !errors.Is(err, provider.ErrNotSent) || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "not sent") {
 					t.Errorf("%s error %v, want a not-sent error mentioning %q", op, err, tt.wantErr)
 				}
 			}
@@ -463,8 +468,8 @@ func TestCancelRefund_RefusedBeforeAnyCall(t *testing.T) {
 				answering(http.StatusOK, listAnswer(saleRow("IKSIRPF1", clientRef, "SUCCESS", "28.07.2026 10:16:13", "870.00"))),
 				opAnswering(http.StatusOK, `{"responseCode":"2"}`),
 				lookupReturning(clientRef))
-			if err := tt.run(p); err == nil {
-				t.Fatal("expected an error")
+			if err := tt.run(p); !errors.Is(err, provider.ErrNotSent) {
+				t.Fatalf("error %v, want ErrNotSent", err)
 			}
 			if s.listed() != 0 || len(s.sentForms()) != 0 {
 				t.Errorf("Nkolay was called: list %d, cancel/refund %d", s.listed(), len(s.sentForms()))

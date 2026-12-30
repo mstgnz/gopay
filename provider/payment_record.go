@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -36,6 +37,9 @@ func (r paymentRecorder) open(ctx context.Context, rec NewPaymentRecord) (int64,
 		return 0, ErrPaymentNotRecorded
 	}
 	id, err := r.store.InsertPayment(ctx, rec)
+	if errors.Is(err, ErrPaymentStartInFlight) {
+		return 0, err
+	}
 	if err != nil {
 		logger.Error("Payment refused: payments row not written", err, logger.LogContext{
 			Provider: rec.Provider,
@@ -44,6 +48,14 @@ func (r paymentRecorder) open(ctx context.Context, rec NewPaymentRecord) (int64,
 		return 0, ErrPaymentNotRecorded
 	}
 	return id, nil
+}
+
+// CodePaymentInProgress is the errorCode of a start refused because the same reference is being started.
+const CodePaymentInProgress = "PAYMENT_IN_PROGRESS"
+
+// consumerReference is the consumer's own id for a payment. Consumers fill different fields.
+func consumerReference(request PaymentRequest) string {
+	return cmp.Or(request.ID, request.ReferenceID, request.ConversationID)
 }
 
 // record writes an event for a row; a failure is logged, never returned.

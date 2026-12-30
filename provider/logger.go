@@ -710,7 +710,7 @@ func (l *ProviderSpecificLogger) SearchLogs(ctx context.Context, tenantID, provi
 
 	// Add error filter if in query
 	if shouldFilterErrors(query) {
-		querySQL += " AND error_code IS NOT NULL"
+		querySQL += " AND error_code <> ''"
 	}
 
 	// Add time range filter if in query
@@ -774,7 +774,7 @@ func (l *ProviderSpecificLogger) GetRecentErrorLogs(ctx context.Context, tenantI
 		       method, endpoint, payment_id, transaction_id, amount, currency, 
 		       status, error_code, processing_ms, user_agent, client_ip
 		FROM %s
-		WHERE tenant_id = $1 AND error_code IS NOT NULL 
+		WHERE tenant_id = $1 AND error_code <> '' 
 		AND request_at >= NOW() - INTERVAL '%d hours'
 		ORDER BY request_at DESC
 		LIMIT 100
@@ -800,56 +800,26 @@ func (l *ProviderSpecificLogger) GetProviderStats(ctx context.Context, tenantID,
 		return nil, fmt.Errorf("invalid tenant ID: %w", err)
 	}
 
-	query := fmt.Sprintf(`
-		SELECT 
-			COUNT(*) as total_requests,
-			COUNT(CASE WHEN status = 'success' THEN 1 END) as success_count,
-			COUNT(CASE WHEN error_code IS NOT NULL THEN 1 END) as error_count,
-			AVG(processing_ms) as avg_processing_ms,
-			SUM(amount) as total_amount
-		FROM %s
-		WHERE tenant_id = $1 
-		AND request_at >= NOW() - INTERVAL '%d hours'
-	`, provider, hours)
-
-	var stats struct {
-		TotalRequests   int      `json:"total_requests"`
-		SuccessCount    int      `json:"success_count"`
-		ErrorCount      int      `json:"error_count"`
-		AvgProcessingMs *float64 `json:"avg_processing_ms"`
-		TotalAmount     *float64 `json:"total_amount"`
-	}
-
-	err = l.db.QueryRowContext(ctx, query, tenantIDInt).Scan(
-		&stats.TotalRequests,
-		&stats.SuccessCount,
-		&stats.ErrorCount,
-		&stats.AvgProcessingMs,
-		&stats.TotalAmount,
-	)
+	stats, err := postgres.NewLogger(l.db).RequestStats(ctx, tenantIDInt, provider, hours)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get provider stats: %w", err)
+		return nil, err
 	}
 
 	result := map[string]any{
-		"total_requests": stats.TotalRequests,
-		"success_count":  stats.SuccessCount,
-		"error_count":    stats.ErrorCount,
+		"total_requests": stats.Total,
+		"success_count":  stats.Successful,
+		"error_count":    stats.Failed,
 		"success_rate":   0.0,
 	}
-
-	if stats.TotalRequests > 0 {
-		result["success_rate"] = float64(stats.SuccessCount) / float64(stats.TotalRequests) * 100
+	if stats.Total > 0 {
+		result["success_rate"] = float64(stats.Successful) / float64(stats.Total) * 100
 	}
-
-	if stats.AvgProcessingMs != nil {
-		result["avg_processing_ms"] = *stats.AvgProcessingMs
+	if stats.AvgMs != nil {
+		result["avg_processing_ms"] = *stats.AvgMs
 	}
-
-	if stats.TotalAmount != nil {
-		result["total_amount"] = *stats.TotalAmount
+	if stats.Amount != nil {
+		result["total_amount"] = *stats.Amount
 	}
-
 	return result, nil
 }
 
@@ -916,7 +886,7 @@ func (l *ProviderSpecificLogger) scanPaymentLogs(rows *sql.Rows, provider string
 		}
 
 		// Set error info
-		if errorCode.Valid {
+		if errorCode.String != "" { // an answered request stores an empty code
 			log.Error = &postgres.ErrorInfo{
 				Code:    errorCode.String,
 				Message: errorCode.String,
@@ -929,77 +899,52 @@ func (l *ProviderSpecificLogger) scanPaymentLogs(rows *sql.Rows, provider string
 	return logs, rows.Err()
 }
 
-// Helper functions to extract information from query map
-func extractPaymentIDFromQuery(query map[string]any) (string, bool) {
-	if match, ok := query["match"].(map[string]any); ok {
-		if paymentID, ok := match["payment_info.payment_id"].(string); ok {
-			return paymentID, true
+// queryConditions lists the query's conditions; ListLogs nests one bool.must per combined filter.
+func queryConditions(query map[string]any) []map[string]any {
+	boolQuery, _ := query["bool"].(map[string]any)
+	must, ok := boolQuery["must"].([]map[string]any)
+	if !ok {
+		return []map[string]any{query}
+	}
+	var conditions []map[string]any
+	for _, condition := range must {
+		conditions = append(conditions, queryConditions(condition)...)
+	}
+	return conditions
+}
+
+// conditionValue reads the text at kind.field from the first condition that has it.
+func conditionValue(query map[string]any, kind, field string) (string, bool) {
+	for _, condition := range queryConditions(query) {
+		fields, _ := condition[kind].(map[string]any)
+		if value, ok := fields[field].(string); ok {
+			return value, true
 		}
 	}
 	return "", false
+}
+
+func extractPaymentIDFromQuery(query map[string]any) (string, bool) {
+	return conditionValue(query, "match", "payment_info.payment_id")
 }
 
 func extractStatusFromQuery(query map[string]any) (string, bool) {
-	if match, ok := query["match"].(map[string]any); ok {
-		if status, ok := match["payment_info.status"].(string); ok {
-			return status, true
-		}
-	}
-	if boolQuery, ok := query["bool"].(map[string]any); ok {
-		if must, ok := boolQuery["must"].([]map[string]any); ok {
-			for _, condition := range must {
-				if match, ok := condition["match"].(map[string]any); ok {
-					if status, ok := match["payment_info.status"].(string); ok {
-						return status, true
-					}
-				}
-			}
-		}
-	}
-	return "", false
+	return conditionValue(query, "match", "payment_info.status")
 }
 
 func shouldFilterErrors(query map[string]any) bool {
-	if exists, ok := query["exists"].(map[string]any); ok {
-		if field, ok := exists["field"].(string); ok && field == "error.code" {
-			return true
-		}
-	}
-	if boolQuery, ok := query["bool"].(map[string]any); ok {
-		if must, ok := boolQuery["must"].([]map[string]any); ok {
-			for _, condition := range must {
-				if exists, ok := condition["exists"].(map[string]any); ok {
-					if field, ok := exists["field"].(string); ok && field == "error.code" {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
+	field, _ := conditionValue(query, "exists", "field")
+	return field == "error.code"
 }
 
+// extractTimeRangeFromQuery reads the hours of a "now-24h" lower bound.
 func extractTimeRangeFromQuery(query map[string]any) (int, bool) {
-	if rangeQuery, ok := query["range"].(map[string]any); ok {
-		if timestamp, ok := rangeQuery["timestamp"].(map[string]any); ok {
-			if gte, ok := timestamp["gte"].(string); ok {
-				// Parse "now-24h" format
-				if strings.HasPrefix(gte, "now-") && strings.HasSuffix(gte, "h") {
-					hoursStr := strings.TrimSuffix(strings.TrimPrefix(gte, "now-"), "h")
-					if hours, err := strconv.Atoi(hoursStr); err == nil {
-						return hours, true
-					}
-				}
-			}
-		}
-	}
-	if boolQuery, ok := query["bool"].(map[string]any); ok {
-		if must, ok := boolQuery["must"].([]map[string]any); ok {
-			for _, condition := range must {
-				if hours, ok := extractTimeRangeFromQuery(condition); ok {
-					return hours, true
-				}
-			}
+	for _, condition := range queryConditions(query) {
+		rangeQuery, _ := condition["range"].(map[string]any)
+		timestamp, _ := rangeQuery["timestamp"].(map[string]any)
+		gte, _ := timestamp["gte"].(string)
+		if hours, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(gte, "now-"), "h")); err == nil {
+			return hours, true
 		}
 	}
 	return 0, false

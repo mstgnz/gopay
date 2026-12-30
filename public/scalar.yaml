@@ -1127,7 +1127,7 @@ paths:
                   example: 2
                 provider:
                   type: string
-                  enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+                  enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
                   description: Payment provider name (select from list)
                   example: paycell
                 environment:
@@ -1203,7 +1203,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
       responses:
@@ -1240,7 +1240,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: tenant_id
@@ -1306,7 +1306,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: environment
@@ -1339,6 +1339,13 @@ paths:
           description: Invalid request or provider not supported
         '401':
           description: Unauthorized - Invalid JWT token
+        '409':
+          description: |
+            `errorCode` `PAYMENT_IN_PROGRESS`: another start with the same reference (`id`, else `referenceId`, else `conversationId`) is waiting for its provider. This request sent nothing, but the earlier one may still charge. Wait for the other answer or read its status; a start that ended does not block a new attempt.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: |
             The payment could not be started. `errorCode` says whether the provider was reached:
@@ -1695,6 +1702,8 @@ paths:
           description: Unauthorized - Invalid JWT token
         '404':
           description: Saved card not found
+        '409':
+          description: "`errorCode` `PAYMENT_IN_PROGRESS`: another start with the same `conversationId` is waiting for its provider. This request sent nothing, but the earlier one may still charge."
         '500':
           description: Internal server error
 
@@ -1767,13 +1776,15 @@ paths:
             example: {paymentId: "28157797", ip: 85.34.78.112, reason: BUYER_REQUEST}
       responses:
         '200': {description: "data: paymentId, price, currency, conversationId"}
+        '409': {description: "Another cancel is running, or an earlier one has no known outcome; this request sent nothing"}
         '422': {description: Refused (on a later day, refund instead)}
         '502': {description: Provider unavailable; outcome unknown}
+        '503': {description: "The cancel was not sent: it could not be recorded first, or there was no connection to the provider"}
 
   /v1/payments/{provider}/checkout/refund:
     post:
       summary: Refund part or all of one paid item
-      description: A refusal with providerErrorCode 10223 on the payment's day means cancel instead. Refunds are not deduplicated; after a 502 the refund may have happened.
+      description: A refusal with providerErrorCode 10223 on the payment's day means cancel instead. After a 502 the refund may have happened, and further refunds of the item answer 409 until an operator checks the provider.
       tags: [Hosted Checkout]
       security:
         - BearerAuth: []
@@ -1787,8 +1798,10 @@ paths:
             example: {paymentTransactionId: "30113131", price: "100.00", ip: 85.34.78.112}
       responses:
         '200': {description: "data: paymentId, paymentTransactionId, price, currency, conversationId"}
+        '409': {description: "Another refund of the item is running, or an earlier one has no known outcome; this request sent nothing"}
         '422': {description: Refused}
         '502': {description: Provider unavailable; outcome unknown}
+        '503': {description: "The refund was not sent: it could not be recorded first, or there was no connection to the provider"}
 
   /v1/payments/{provider}/submerchants:
     post:
@@ -1881,7 +1894,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: paymentID
@@ -1931,7 +1944,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: paymentID
@@ -1970,11 +1983,11 @@ paths:
         '401':
           description: Unauthorized - Invalid JWT token
         '409':
-          description: Another cancel or refund of this payment is running, or an earlier one has no known outcome yet. Nothing was sent; retry later.
+          description: Another cancel or refund of this payment is running, or an earlier one has no known outcome yet. This request sent nothing. The earlier one may have returned the money, so do not count this answer as a refusal; retry later.
         '500':
-          description: Internal server error
+          description: The cancel failed and its outcome is unknown; the payment may be cancelled. Do not count this answer as a refusal.
         '503':
-          description: The cancel could not be recorded first, so it was not sent. Retry later.
+          description: The cancel was not sent to the provider, and `error` says why (for example no connection, or the provider lists no successful sale to cancel). Nothing changed, so another attempt is allowed.
 
   # Refund Operations
   /v1/payments/{provider}/refund:
@@ -1992,7 +2005,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: environment
@@ -2028,11 +2041,11 @@ paths:
         '404':
           description: Payment not found
         '409':
-          description: Another cancel or refund of this payment is running, or an earlier one has no known outcome yet. Nothing was sent; retry later. A retry of a refund that already reached the bank answers 200 without sending it again.
+          description: Another cancel or refund of this payment is running, or an earlier one has no known outcome yet. This request sent nothing. The earlier one may have returned the money, so do not count this answer as a refusal; retry later. Where GoPay can read the refunds back from the bank (paycell, yapikredi), a retry of a refund whose answer was lost but which reached the bank answers 200 without sending it again; where it cannot, or could not read the total before the refund, the payment stays at 409 until an operator checks the bank.
         '500':
-          description: Internal server error
+          description: The refund failed and its outcome is unknown; the money may have gone back. Do not count this answer as a refusal.
         '503':
-          description: The refund could not be recorded first, so it was not sent. Retry later.
+          description: The refund was not sent to the provider, and `error` says why (for example no connection, or the provider lists no successful sale to refund). No money moved, so another attempt is allowed.
 
   # Installment Operations
   /v1/payments/{provider}/installments:
@@ -2065,7 +2078,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: nkolay
         - name: environment
@@ -2228,7 +2241,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name (must exist in providers table)
           example: paycell
         - name: state
@@ -2296,7 +2309,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name (must exist in providers table)
           example: paycell
         - name: state
@@ -2389,7 +2402,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: environment
@@ -2502,12 +2515,12 @@ paths:
     get:
       summary: Get dashboard statistics
       description: |
-        Retrieves comprehensive dashboard statistics including:
-        - Payment volume and success rates
-        - Provider performance metrics
-        - Recent transaction trends
-        - Error rates and common issues
-        
+        Payments of the last 24 hours, compared with the 24 hours before.
+
+        Totals count payments, not requests, from the `payments` table (filled since 2026-11-25). A payment
+        cancelled or refunded later still counts as successful. Hosted checkout payments are not counted.
+        `avgResponseTime` covers every logged request.
+
         **JWT Authentication Required** - Tenant information is extracted from JWT token.
         
         **Tenant Security Rules:**
@@ -2535,7 +2548,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
             default: all
           description: Payment provider filter
           example: "all"
@@ -2579,62 +2592,49 @@ paths:
                     example: true
                   message:
                     type: string
-                    example: "Dashboard statistics retrieved"
+                    example: "Dashboard stats retrieved successfully"
                   data:
                     type: object
                     properties:
                       totalPayments:
                         type: integer
-                        example: 1250
-                      successfulPayments:
-                        type: integer
-                        example: 1187
-                      failedPayments:
-                        type: integer
-                        example: 63
+                        example: 75
                       successRate:
                         type: number
                         format: float
-                        example: 94.96
+                        description: Percent of the payments
+                        example: 94.67
                       totalVolume:
                         type: number
                         format: float
+                        description: Amount of the successful payments
                         example: 125430.50
-                      averageAmount:
+                      avgResponseTime:
                         type: number
                         format: float
-                        example: 100.34
-                      topProviders:
-                        type: array
-                        items:
-                          type: object
-                          properties:
-                            provider:
-                              type: string
-                              example: "iyzico"
-                            count:
-                              type: integer
-                              example: 450
-                            volume:
-                              type: number
-                              format: float
-                              example: 45230.75
-                      recentTrends:
-                        type: array
-                        items:
-                          type: object
-                          properties:
-                            hour:
-                              type: string
-                              format: date-time
-                              example: "2024-01-15T10:00:00Z"
-                            payments:
-                              type: integer
-                              example: 52
-                            volume:
-                              type: number
-                              format: float
-                              example: 5234.20
+                        description: Milliseconds
+                        example: 412.5
+                      totalPaymentsChange:
+                        type: string
+                        example: "+12.0% from previous 24h"
+                      successRateChange:
+                        type: string
+                        example: "-1.2% from previous 24h"
+                      totalVolumeChange:
+                        type: string
+                        example: "+100.0% from previous 24h"
+                      avgResponseChange:
+                        type: string
+                        example: "+20ms from previous 24h"
+                      activeTenants:
+                        type: integer
+                        example: 4
+                      activeProviders:
+                        type: integer
+                        example: 2
+                      environment:
+                        type: string
+                        example: "all"
         '401':
           description: Unauthorized - Invalid JWT token
         '500':
@@ -2644,12 +2644,8 @@ paths:
     get:
       summary: Get provider statistics
       description: |
-        Retrieves performance statistics for all payment providers including:
-        - Success rates by provider
-        - Average processing times
-        - Error rates and common failures
-        - Volume distribution
-        
+        The last 24 hours of every provider a tenant has configured. Payments are counted as on the dashboard.
+
         **JWT Authentication Required** - Tenant information is extracted from JWT token.
         
         **Tenant Security Rules:**
@@ -2671,7 +2667,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
             default: all
           description: Payment provider filter
           example: "all"
@@ -2718,38 +2714,30 @@ paths:
                     items:
                       type: object
                       properties:
-                        provider:
+                        name:
                           type: string
-                          example: "iyzico"
-                        totalPayments:
+                          example: "Paycell"
+                        status:
+                          type: string
+                          enum: [online, degraded, offline]
+                          description: degraded when the average response time is above 400 ms, offline without payments
+                          example: "online"
+                        responseTime:
+                          type: string
+                          example: "350ms"
+                        transactions:
                           type: integer
-                          example: 450
-                        successfulPayments:
-                          type: integer
-                          example: 428
+                          example: 75
                         successRate:
                           type: number
                           format: float
                           example: 95.11
-                        totalVolume:
-                          type: number
-                          format: float
-                          example: 45230.75
-                        averageProcessingTime:
-                          type: number
-                          format: float
-                          example: 1250.5
-                        commonErrors:
-                          type: array
-                          items:
-                            type: object
-                            properties:
-                              errorCode:
-                                type: string
-                                example: "INSUFFICIENT_FUNDS"
-                              count:
-                                type: integer
-                                example: 15
+                        environment:
+                          type: string
+                          example: "all"
+                        tenantCount:
+                          type: integer
+                          example: 3
         '401':
           description: Unauthorized - Invalid JWT token
         '500':
@@ -2759,12 +2747,9 @@ paths:
     get:
       summary: Get recent payment activity
       description: |
-        Retrieves recent payment activity for real-time monitoring:
-        - Latest transactions
-        - Status changes
-        - Failed payments
-        - Refunds and cancellations
-        
+        The newest logged requests that carry an amount and a payment id: starts, callbacks and status queries. One
+        payment can appear several times. Refunds, and cancels whose answer has no amount, are not listed yet.
+
         **JWT Authentication Required** - Tenant information is extracted from JWT token.
         
         **Tenant Security Rules:**
@@ -2780,9 +2765,9 @@ paths:
           schema:
             type: integer
             minimum: 1
-            maximum: 100
+            maximum: 50
             default: 10
-          description: Maximum number of activities to return
+          description: Maximum number of activities to return; a value outside the range means 10
           example: 10
         - name: tenant_id
           in: query
@@ -2796,7 +2781,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
             default: all
           description: Payment provider filter
           example: "all"
@@ -2825,33 +2810,42 @@ paths:
                     items:
                       type: object
                       properties:
-                        timestamp:
+                        type:
                           type: string
-                          format: date-time
-                          example: "2024-01-15T10:30:00Z"
+                          enum: [payment, refund]
+                          example: "payment"
                         provider:
                           type: string
-                          example: "iyzico"
-                        paymentId:
-                          type: string
-                          example: "payment_123"
+                          example: "Paycell"
                         amount:
-                          type: number
-                          format: float
-                          example: 100.50
-                        currency:
                           type: string
-                          example: "TRY"
+                          example: "₺100.50"
                         status:
                           type: string
-                          example: "successful"
-                        customerEmail:
+                          enum: [success, processing, failed]
+                          example: "success"
+                        time:
                           type: string
-                          example: "user@example.com"
-                        activityType:
+                          example: "12m ago"
+                        id:
                           type: string
-                          enum: [payment, refund, cancellation, status_change]
-                          example: "payment"
+                          description: The paymentId
+                          example: "payment_123"
+                        tenantId:
+                          type: string
+                          example: "2"
+                        environment:
+                          type: string
+                          example: "production"
+                        request:
+                          type: string
+                          description: The logged request, card data masked
+                        response:
+                          type: string
+                          description: The logged answer
+                        endpoint:
+                          type: string
+                          example: "/payment/3d"
         '401':
           description: Unauthorized - Invalid JWT token
         '500':
@@ -2861,12 +2855,9 @@ paths:
     get:
       summary: Get payment trends
       description: |
-        Retrieves payment trends over time for analytics:
-        - Daily payment volumes for selected month/year
-        - Success rate trends
-        - Provider performance over time
-        - Monthly patterns
-        
+        Successful and failed payments and the successful volume per day of one month, counted as on the dashboard.
+        Days before 2026-11-25 are zero.
+
         **JWT Authentication Required** - Tenant information is extracted from JWT token.
         
         **Tenant Security Rules:**
@@ -2888,7 +2879,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [all, iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
             default: all
           description: Payment provider filter
           example: "all"
@@ -3019,13 +3010,9 @@ paths:
     get:
       summary: Get active providers list
       description: |
-        Retrieves list of configured payment providers for the authenticated tenant.
-        
-        **JWT Authentication Required** - Tenant information is extracted from JWT token.
-        
-        **Access Control:**
-        - Admin users: Returns all providers across all tenants
-        - Regular users: Returns only their configured providers
+        Retrieves the payment providers configured by any tenant. The answer is the same for every user.
+
+        **JWT Authentication Required**
       tags: [Analytics]
       security:
         - BearerAuth: []
@@ -3091,7 +3078,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: "iyzico"
         - name: payment_id
@@ -3228,7 +3215,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: paymentId
@@ -3330,7 +3317,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: paymentID
@@ -3398,7 +3385,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: hours
@@ -3469,7 +3456,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: iyzico
         - name: hours
@@ -4031,7 +4018,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, yapikredi]
+            enum: [iyzico, ozanpay, stripe, paycell, papara, nkolay, paytr, payu, payten, ziraat, akbank, yapikredi]
           description: Payment provider name
           example: paycell
         - name: environment

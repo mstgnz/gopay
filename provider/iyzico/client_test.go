@@ -180,8 +180,9 @@ func TestDoTransportFailureIsUnavailable(t *testing.T) {
 	srv.Close()
 	c := newClient(testAPIKey, testSecretKey, srv.URL)
 	var out struct{}
-	if err := c.do(context.Background(), http.MethodPost, "/x", map[string]string{}, &out); !errors.Is(err, provider.ErrProviderUnavailable) {
-		t.Fatalf("want unavailable, got %v", err)
+	err := c.do(context.Background(), http.MethodPost, "/x", map[string]string{}, &out)
+	if !errors.Is(err, provider.ErrProviderUnavailable) || !errors.Is(err, provider.ErrProviderUnreachable) {
+		t.Fatalf("a refused connection must be unavailable and unreachable, got %v", err)
 	}
 }
 
@@ -200,8 +201,9 @@ func TestDoTimeoutIsUnavailable(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	var out struct{}
-	if err := c.do(ctx, http.MethodPost, "/x", map[string]string{}, &out); !errors.Is(err, provider.ErrProviderUnavailable) {
-		t.Fatalf("want unavailable, got %v", err)
+	err := c.do(ctx, http.MethodPost, "/x", map[string]string{}, &out)
+	if !errors.Is(err, provider.ErrProviderUnavailable) || errors.Is(err, provider.ErrProviderUnreachable) {
+		t.Fatalf("a lost answer must be unavailable, not unreachable, got %v", err)
 	}
 }
 

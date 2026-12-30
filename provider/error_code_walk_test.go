@@ -15,9 +15,8 @@ import (
 // with no provider call behind it is listed here with the reason.
 func TestEveryLogErrorSiteNamesAnUnreachableProvider(t *testing.T) {
 	noProviderCall := map[string]string{
-		`service.go "PAYMENT_RECORD_ERROR"`: "the payments row was not written, so the provider was not called",
-		`service.go "WEBHOOK_ERROR"`:        "an incoming webhook, GoPay calls no provider",
-		`operation_guard.go code`:           "a cancel or refund the guard refused before any provider call",
+		`service.go "WEBHOOK_ERROR"`: "an incoming webhook, GoPay calls no provider",
+		`operation_guard.go code`:    "a cancel or refund the guard refused before any provider call",
 	}
 
 	entries, err := os.ReadDir(".")

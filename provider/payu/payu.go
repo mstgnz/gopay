@@ -197,7 +197,7 @@ func (p *PayUProvider) GetPaymentStatus(ctx context.Context, request provider.Ge
 // CancelPayment cancels a payment
 func (p *PayUProvider) CancelPayment(ctx context.Context, request provider.CancelRequest) (*provider.PaymentResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("payu: paymentID is required")
+		return nil, provider.NotSent(errors.New("payu: paymentID is required"))
 	}
 
 	payuReq := map[string]any{
@@ -221,7 +221,7 @@ func (p *PayUProvider) CancelPayment(ctx context.Context, request provider.Cance
 // RefundPayment issues a refund for a payment
 func (p *PayUProvider) RefundPayment(ctx context.Context, request provider.RefundRequest) (*provider.RefundResponse, error) {
 	if request.PaymentID == "" {
-		return nil, errors.New("payu: paymentID is required")
+		return nil, provider.NotSent(errors.New("payu: paymentID is required"))
 	}
 
 	payuReq := p.mapToRefundRequest(request)

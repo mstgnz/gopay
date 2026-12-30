@@ -78,7 +78,7 @@ func (h *PaymentHandler) ProcessPayment(w http.ResponseWriter, r *http.Request) 
 	// Process the payment
 	resp, err := h.paymentService.CreatePayment(ctx, environment, providerName, req)
 	if err != nil {
-		response.ErrorWithCode(w, http.StatusInternalServerError, "Payment failed", paymentStartErrorCode(err), err)
+		response.ErrorWithCode(w, paymentStartErrorStatus(err), "Payment failed", paymentStartErrorCode(err), err)
 		return
 	}
 
@@ -93,10 +93,22 @@ const startErrorGeneric = "PAYMENT_ERROR"
 // paymentStartErrorCode is the errorCode of a failed payment start. PROVIDER_UNREACHABLE means the
 // failing call never connected; a start makes its charging call last, so no charge was sent.
 func paymentStartErrorCode(err error) string {
+	if errors.Is(err, provider.ErrPaymentStartInFlight) {
+		return provider.CodePaymentInProgress
+	}
 	if errors.Is(err, provider.ErrProviderUnreachable) {
 		return provider.CodeProviderUnreachable
 	}
 	return startErrorGeneric
+}
+
+// paymentStartErrorStatus is 409 for a start refused because the same payment is being started, which
+// sent nothing to the provider, and 500 for every other failure.
+func paymentStartErrorStatus(err error) int {
+	if errors.Is(err, provider.ErrPaymentStartInFlight) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
 }
 
 // GetPaymentStatus handles payment status requests
@@ -175,17 +187,25 @@ func (h *PaymentHandler) CancelPayment(w http.ResponseWriter, r *http.Request) {
 	response.Return(w, http.StatusOK, resp.Success, resp.Message, resp)
 }
 
-// operationErrorStatus is the HTTP status of a failed cancel or refund. A refusal by the duplicate
-// guard is a conflict the caller resolves by waiting; a guard that could not record is unavailable.
+// operationErrorStatus is the HTTP status of a failed cancel or refund: 409 an earlier one is open, 503
+// this one was not sent, 500 its outcome is unknown.
 func operationErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, provider.ErrOperationInFlight), errors.Is(err, provider.ErrOperationUnresolved):
 		return http.StatusConflict
-	case errors.Is(err, provider.ErrOperationNotRecorded):
+	case errors.Is(err, provider.ErrInvalidRequest):
+		return http.StatusBadRequest
+	case errors.Is(err, provider.ErrOperationNotRecorded), operationNotSent(err):
 		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+// operationNotSent reports a cancel or refund that failed before it reached the provider, the errors
+// on which the duplicate guard frees the payment.
+func operationNotSent(err error) bool {
+	return errors.Is(err, provider.ErrNotSent) || errors.Is(err, provider.ErrProviderUnreachable)
 }
 
 // RefundPayment handles payment refund requests

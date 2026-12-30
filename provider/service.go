@@ -101,12 +101,12 @@ func (s *PaymentService) CreatePayment(ctx context.Context, environment, provide
 	}
 	rowID, err := s.recorder.open(ctx, NewPaymentRecord{
 		TenantID: tenantID, Provider: providerName, Environment: environment, Channel: channel,
-		ConsumerReference: request.ID, Amount: request.Amount, Currency: request.Currency,
+		ConsumerReference: consumerReference(request), Amount: request.Amount, Currency: request.Currency,
 		Installment: request.InstallmentCount, StartLogID: logID,
 	})
 	if err != nil {
 		if logID > 0 {
-			if logErr := s.logger.LogError(ctx, logID, "PAYMENT_RECORD_ERROR", err.Error(), time.Since(startTime).Milliseconds()); logErr != nil {
+			if logErr := s.logger.LogError(ctx, logID, providerErrorCode(err, "PAYMENT_RECORD_ERROR"), err.Error(), time.Since(startTime).Milliseconds()); logErr != nil {
 				logger.Warn("Failed to log payment record error", logger.LogContext{
 					Provider: providerName,
 					Fields:   map[string]any{"log_id": logID, "error": logErr.Error()},
@@ -334,7 +334,7 @@ func (s *PaymentService) CancelPayment(ctx context.Context, environment, provide
 
 	request.LogID = logID
 	key := PaymentKey{TenantID: tenantID, Provider: providerName, Environment: environment, ProviderPaymentID: request.PaymentID}
-	opID, replay, guardErr := s.beginOperation(ctx, provider, key, OperationCancel, nil, logID)
+	opID, replay, guardErr := s.recorder.beginOperation(ctx, provider, key, OperationCancel, nil, logID)
 	if guardErr != nil {
 		s.logOperationRefusal(ctx, logID, "CANCEL_REFUSED", guardErr, startTime)
 		return nil, guardErr
@@ -350,7 +350,8 @@ func (s *PaymentService) CancelPayment(ctx context.Context, environment, provide
 	}
 
 	response, err := provider.CancelPayment(ctx, request)
-	s.finishOperation(ctx, providerName, opID, err == nil && response != nil && response.Success)
+	s.recorder.finishOperation(ctx, providerName, opID,
+		operationOutcome(response != nil && response.Success, response != nil && response.Declined, err))
 	if rowID := s.recorder.find(ctx, key); rowID > 0 {
 		success, code := false, ""
 		if response != nil {
@@ -417,10 +418,10 @@ func (s *PaymentService) RefundPayment(ctx context.Context, environment, provide
 	key := PaymentKey{TenantID: tenantID, Provider: providerName, Environment: environment, ProviderPaymentID: request.PaymentID}
 	// 0 asks some providers for a full refund; the amount is then unknown, not zero.
 	var amount *float64
-	if request.RefundAmount > 0 {
+	if request.RefundAmount != 0 {
 		amount = &request.RefundAmount
 	}
-	opID, replay, guardErr := s.beginOperation(ctx, provider, key, OperationRefund, amount, logID)
+	opID, replay, guardErr := s.recorder.beginOperation(ctx, provider, key, OperationRefund, amount, logID)
 	if guardErr != nil {
 		s.logOperationRefusal(ctx, logID, "REFUND_REFUSED", guardErr, startTime)
 		return nil, guardErr
@@ -436,7 +437,8 @@ func (s *PaymentService) RefundPayment(ctx context.Context, environment, provide
 	}
 
 	response, err := provider.RefundPayment(ctx, request)
-	s.finishOperation(ctx, providerName, opID, err == nil && response != nil && response.Success)
+	s.recorder.finishOperation(ctx, providerName, opID,
+		operationOutcome(response != nil && response.Success, response != nil && response.Declined, err))
 	if rowID := s.recorder.find(ctx, key); rowID > 0 {
 		success, code := false, ""
 		if response != nil {

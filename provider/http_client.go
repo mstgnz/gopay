@@ -229,7 +229,11 @@ func (c *ProviderHTTPClient) sendRequest(ctx context.Context, req *HTTPRequest, 
 		if attempted.Load() && !connected.Load() {
 			return nil, fmt.Errorf("%w: could not connect to %s, the request was not sent: %w", ErrProviderUnreachable, httpReq.URL.Host, err)
 		}
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
+		err = fmt.Errorf("HTTP request failed: %w", err)
+		if !connected.Load() {
+			return nil, NotSent(err) // e.g. the deadline passed before the call
+		}
+		return nil, err
 	}
 	defer resp.Body.Close()
 
